@@ -8,7 +8,7 @@ Keyboard-first terminal UI for Azure DevOps: work items, sprint board, pull requ
 cargo install --path .
 export AZURE_DEVOPS_EXT_PAT=...                 # PAT: Work Items (read/write), Code (read/write), Project and Team (read)
 export AZURE_DEVOPS_ORGS="my-org other-org"     # first one is the default
-export ADO_PROJECT=MyProject                    # optional, otherwise a picker opens
+export ADO_PROJECT=MyProject                    # optional, otherwise the last project or a picker
 export ADO_TEAM="My Team"                       # optional, board picks your first team
 kz
 ```
@@ -25,7 +25,9 @@ kz
 | `Enter`, `q`/`Esc` | open detail, back |
 | `r` | refresh |
 | `o`, `y` | open in browser, copy URL |
-| `:org`, `:project` | switch organization, project |
+| `:org`, `:project` | switch organization, project (remembered per org) |
+| `Tab`, `Shift-Tab` after `:` | complete commands, orgs, projects, teams |
+| `]`, `[` (detail) | next, previous comment |
 | `t` (board), `:team [name]` | choose the board team |
 | `q`, `Ctrl-c` | quit |
 

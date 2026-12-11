@@ -116,7 +116,26 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     if let Mode::Command(line) = &app.mode {
-        frame.render_widget(Line::from(format!(":{line}█")), area);
+        let mut spans = vec![Span::raw(format!(":{line}█"))];
+        let (hints, selected) = app.command_hints();
+        if !hints.is_empty() {
+            spans.push(Span::styled("   Tab ", Style::new().fg(MUTED)));
+        }
+        for (index, hint) in hints.iter().enumerate() {
+            // Show only the part being completed, e.g. the project name.
+            let word = hint.split_once(' ').map_or(hint.as_str(), |(_, rest)| rest);
+            let word = if word.is_empty() {
+                hint.trim_end()
+            } else {
+                word
+            };
+            let style = match Some(index) == selected {
+                true => SELECTED,
+                false => Style::new().fg(MUTED),
+            };
+            spans.extend([Span::styled(word.to_string(), style), Span::raw("  ")]);
+        }
+        frame.render_widget(Line::from(spans), area);
         return;
     }
     if let Mode::Confirm { prompt, .. } = &app.mode {

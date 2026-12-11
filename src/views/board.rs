@@ -285,6 +285,11 @@ pub struct State {
 }
 
 impl State {
+    /// Loaded team names, for `:team` completion.
+    pub fn team_names(&self) -> impl Iterator<Item = &str> {
+        self.teams.iter().map(|team| team.name.as_str())
+    }
+
     /// Called when the tab becomes visible or the project changed. Load data if empty.
     pub fn on_activate(&mut self, context: &Context) -> Vec<Effect> {
         if self.requested {

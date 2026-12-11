@@ -200,13 +200,21 @@ pub const GLOBAL_HELP: &[(&str, &str)] = &[
     (":org <name>", "switch organization"),
     (":project [name]", "switch project (picker)"),
     (":team <name>", "board team"),
+    (": … Tab", "complete commands, orgs, projects, teams"),
     ("?", "this help"),
     ("q  :q  Ctrl-c", "back / quit"),
 ];
 
+/// Commands for `:` completion. A trailing space means the command takes an argument.
+const COMMANDS: &[&str] = &["org ", "project ", "team ", "quit"];
+const WORK_ITEM_COMMANDS: &[&str] = &["wiql ", "id "];
+
 pub struct App {
     pub tab: Tab,
     pub mode: Mode,
+    /// Tab completion in command mode: the text typed before the first Tab and
+    /// the index of the candidate shown.
+    pub completion: Option<(String, usize)>,
     pub orgs: Vec<String>,
     pub context: Context,
     pub projects: Vec<Project>,
@@ -243,6 +251,7 @@ impl App {
         let mut app = App {
             tab: Tab::WorkItems,
             mode: Mode::Normal,
+            completion: None,
             orgs,
             context: Context {
                 org,
@@ -473,6 +482,9 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return vec![Effect::Quit];
         }
+        if !matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.completion = None;
+        }
         match &mut self.mode {
             Mode::Normal => self.on_normal_key(key),
             Mode::Help => {
@@ -488,6 +500,37 @@ impl App {
                     self.status = "cancelled".into();
                     Vec::new()
                 }
+            }
+            Mode::Command(line) if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) => {
+                let (typed, index) = match self.completion.take() {
+                    Some((typed, index)) => (typed, Some(index)),
+                    None => (line.clone(), None),
+                };
+                // `:project ` completes from the project list, load it on first use.
+                if typed.starts_with("project ") && self.projects.is_empty() {
+                    let fetch = Effect::Fetch(Request::Projects {
+                        org: self.context.org.clone(),
+                    });
+                    self.status = "loading projects, press Tab again".into();
+                    return self.route(vec![fetch]);
+                }
+                let candidates = completions(&typed, &self.completion_sources());
+                if candidates.is_empty() {
+                    return Vec::new();
+                }
+                let count = candidates.len();
+                let index = match (index, key.code) {
+                    (None, KeyCode::Tab) => 0,
+                    (None, _) => count - 1,
+                    (Some(index), KeyCode::Tab) => (index + 1) % count,
+                    (Some(index), _) => (index + count - 1) % count,
+                };
+                if let Mode::Command(line) = &mut self.mode {
+                    *line = candidates[index].clone();
+                }
+                // A unique match is final, so hints restart from the completed text.
+                self.completion = (count > 1).then_some((typed, index));
+                Vec::new()
             }
             Mode::Command(line) => match key.code {
                 KeyCode::Esc => {
@@ -530,6 +573,31 @@ impl App {
                 }
                 Vec::new()
             }
+        }
+    }
+
+    /// Candidates for `:` completion: commands, orgs, projects and board teams.
+    fn completion_sources(&self) -> Sources<'_> {
+        let mut commands = COMMANDS.to_vec();
+        if self.tab == Tab::WorkItems {
+            commands.extend(WORK_ITEM_COMMANDS);
+        }
+        Sources {
+            commands,
+            orgs: self.orgs.iter().map(String::as_str).collect(),
+            projects: self.projects.iter().map(|p| p.name.as_str()).collect(),
+            teams: self.board.team_names().collect(),
+        }
+    }
+
+    /// Matches shown next to the command line, and the selected one while cycling.
+    pub fn command_hints(&self) -> (Vec<String>, Option<usize>) {
+        let Mode::Command(line) = &self.mode else {
+            return (Vec::new(), None);
+        };
+        match &self.completion {
+            Some((typed, index)) => (completions(typed, &self.completion_sources()), Some(*index)),
+            None => (completions(line, &self.completion_sources()), None),
         }
     }
 
@@ -615,6 +683,44 @@ impl App {
             }
         }
     }
+}
+
+pub struct Sources<'a> {
+    pub commands: Vec<&'a str>,
+    pub orgs: Vec<&'a str>,
+    pub projects: Vec<&'a str>,
+    pub teams: Vec<&'a str>,
+}
+
+/// Full command lines that complete `line`. Prefix matches come first, then
+/// case-insensitive substring matches (`:project adap` finds `VRTE-Adaptive`).
+pub fn completions(line: &str, sources: &Sources) -> Vec<String> {
+    let (head, values, typed) = match line.split_once(' ') {
+        None => ("", &sources.commands, line),
+        Some(("org", typed)) => ("org ", &sources.orgs, typed),
+        Some(("project", typed)) => ("project ", &sources.projects, typed),
+        Some(("team", typed)) => ("team ", &sources.teams, typed),
+        Some(_) => return Vec::new(),
+    };
+    let typed = typed.to_lowercase();
+    let (mut prefix, mut inner): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for value in values {
+        let lower = value.to_lowercase();
+        if lower.starts_with(&typed) {
+            prefix.push(value);
+        } else if !typed.is_empty() && lower.contains(&typed) {
+            inner.push(value);
+        }
+    }
+    prefix.sort_unstable();
+    inner.sort_unstable();
+    prefix
+        .into_iter()
+        .chain(inner)
+        .filter(|value| head.is_empty() || !value.is_empty())
+        .map(|value| format!("{head}{value}"))
+        .filter(|candidate| candidate != line)
+        .collect()
 }
 
 #[cfg(test)]
@@ -961,5 +1067,55 @@ mod tests {
         // Choosing the same project again saves nothing.
         let effects = press(&mut app, ":project Q\n");
         assert!(!effects.iter().any(|e| matches!(e, Effect::SaveChoices(..))));
+    }
+
+    #[test]
+    fn completes_commands_then_arguments() {
+        let sources = Sources {
+            commands: vec!["org ", "project ", "team ", "quit"],
+            orgs: vec!["acme", "beta"],
+            projects: vec!["VRTE-Adaptive", "Adaptive-Tools", "Other"],
+            teams: vec![],
+        };
+        assert_eq!(completions("pr", &sources), ["project "]);
+        assert_eq!(completions("", &sources).len(), 4);
+        assert_eq!(completions("org ", &sources), ["org acme", "org beta"]);
+        assert_eq!(
+            completions("project adap", &sources),
+            ["project Adaptive-Tools", "project VRTE-Adaptive"]
+        );
+        assert!(completions("team x", &sources).is_empty());
+        assert!(completions("wiql x", &sources).is_empty());
+    }
+
+    #[test]
+    fn tab_cycles_and_typing_restarts_completion() {
+        let mut app = app_with_project();
+        app.projects = ["Alpha", "Beta", "Alpine"]
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({"id": name, "name": name})).unwrap()
+            })
+            .into();
+        let tab = |app: &mut App, code| app.on_key(KeyEvent::from(code));
+        press(&mut app, ":proj");
+        tab(&mut app, KeyCode::Tab);
+        assert_eq!(app.mode, Mode::Command("project ".into()));
+        assert_eq!(app.completion, None);
+        press(&mut app, "al");
+        tab(&mut app, KeyCode::Tab);
+        assert_eq!(app.mode, Mode::Command("project Alpha".into()));
+        tab(&mut app, KeyCode::Tab);
+        assert_eq!(app.mode, Mode::Command("project Alpine".into()));
+        assert_eq!(
+            app.command_hints(),
+            (
+                vec!["project Alpha".into(), "project Alpine".into()],
+                Some(1)
+            )
+        );
+        tab(&mut app, KeyCode::BackTab);
+        assert_eq!(app.mode, Mode::Command("project Alpha".into()));
+        press(&mut app, "\n");
+        assert_eq!(app.context.project.as_deref(), Some("Alpha"));
     }
 }
