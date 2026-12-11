@@ -537,6 +537,22 @@ impl State {
         let now = now();
         let visible = self.visible();
         let mut rows = Vec::new();
+        // The title matters most: narrow terminals drop target, draft, author, then repo.
+        let hidden = |column: usize| match column {
+            4 => area.width < 110,
+            7 => area.width < 90,
+            3 => area.width < 80,
+            1 => area.width < 65,
+            _ => false,
+        };
+        fn keep<T>(cells: [T; 9], hidden: &dyn Fn(usize) -> bool) -> Vec<T> {
+            cells
+                .into_iter()
+                .enumerate()
+                .filter(|(column, _)| !hidden(*column))
+                .map(|(_, cell)| cell)
+                .collect()
+        }
         let mut selected_row = None;
         let mut previous = None;
         for (position, index) in visible.iter().enumerate() {
@@ -556,7 +572,7 @@ impl State {
                 selected_row = Some(rows.len());
             }
             let (mine, color) = pull_request.vote_of(me).map_or(("", MUTED), vote_symbol);
-            rows.push(Row::new([
+            let cells = [
                 Line::from(pull_request.pull_request_id.to_string()),
                 Line::from(pull_request.repository.name.as_str()),
                 Line::from(pull_request.title.as_str()),
@@ -566,7 +582,8 @@ impl State {
                 Line::from(vote_summary(pull_request)),
                 Line::from(if pull_request.is_draft { "draft" } else { "" }).fg(MUTED),
                 Line::from(age(&pull_request.creation_date, now)),
-            ]));
+            ];
+            rows.push(Row::new(keep(cells, &hidden)));
         }
         if rows.is_empty() {
             let text = if self.rows.is_empty() {
@@ -599,11 +616,14 @@ impl State {
             Constraint::Length(5),
             Constraint::Length(4),
         ];
-        let header = Row::new([
-            "id", "repo", "title", "author", "target", "me", "votes", "", "age",
-        ])
+        let header = Row::new(keep(
+            [
+                "id", "repo", "title", "author", "target", "me", "votes", "", "age",
+            ],
+            &hidden,
+        ))
         .style(Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED));
-        let table = Table::new(rows, widths)
+        let table = Table::new(rows, keep(widths, &hidden))
             .block(block)
             .header(header)
             .row_highlight_style(SELECTED);

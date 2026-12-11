@@ -35,19 +35,37 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let titles: Vec<String> = Tab::ALL
-        .iter()
-        .enumerate()
-        .map(|(index, tab)| format!("{} {}", index + 1, tab.title()))
-        .collect();
+    let titles = |title: fn(Tab) -> &'static str| -> Vec<String> {
+        Tab::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| format!("{} {}", index + 1, title(*tab)))
+            .collect()
+    };
     // Brand, plus one space of padding on each side of a title and one divider.
-    let tabs_width: usize = BRAND.len() + titles.iter().map(|title| title.len() + 3).sum::<usize>();
+    let width_of = |brand: &str, titles: &[String]| {
+        brand.len() + titles.iter().map(|title| title.len() + 3).sum::<usize>()
+    };
     let (badge, badge_color) = badge(app.online, app.cached_at.map(api::age), app.pending);
     let project = app.context.project.as_deref().unwrap_or("<no project>");
+    // Narrow terminals drop the org, then shorten the tabs, then the brand.
+    let mut brand = BRAND;
+    let mut titles_shown = titles(Tab::title);
     let mut location = format!("  {} / {project} ", app.context.org);
-    if tabs_width + badge.chars().count() + location.chars().count() > usize::from(area.width) {
+    let available = usize::from(area.width).saturating_sub(badge.chars().count());
+    let fits = |brand: &str, titles: &[String], location: &str| {
+        width_of(brand, titles) + location.chars().count() <= available
+    };
+    if !fits(brand, &titles_shown, &location) {
         location = format!("  {project} ");
     }
+    if !fits(brand, &titles_shown, &location) {
+        titles_shown = titles(Tab::short_title);
+    }
+    if !fits(brand, &titles_shown, &location) {
+        brand = " kz ";
+    }
+    let titles = titles_shown;
     let right = Line::from(vec![
         Span::styled(badge, Style::new().fg(badge_color)),
         Span::raw(location).dim(),
@@ -63,10 +81,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         .select(selected)
         .highlight_style(Style::new().fg(ACCENT).bold())
         .divider("│");
-    let brand = Span::styled(BRAND, Style::new().bg(ACCENT).fg(Color::Black).bold());
     let [brand_area, tabs_area] =
-        Layout::horizontal([Constraint::Length(BRAND.len() as u16), Constraint::Fill(1)])
+        Layout::horizontal([Constraint::Length(brand.len() as u16), Constraint::Fill(1)])
             .areas(left);
+    let brand = Span::styled(brand, Style::new().bg(ACCENT).fg(Color::Black).bold());
     frame.render_widget(brand, brand_area);
     frame.render_widget(tabs, tabs_area);
     frame.render_widget(right.right_aligned(), right_area);
