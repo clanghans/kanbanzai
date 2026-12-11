@@ -1,0 +1,537 @@
+use super::draw::{detail_lines, render, short_date, short_name, unescape};
+use super::*;
+use crate::api::work_items::content_patch;
+
+fn context() -> Context {
+    Context {
+        org: "acme".into(),
+        project: Some("P".into()),
+        ..Context::default()
+    }
+}
+
+fn scope() -> Scope {
+    context().scope().unwrap()
+}
+
+fn item(id: u32, kind: &str, state: &str, title: &str) -> WorkItem {
+    serde_json::from_value(json!({"id": id, "fields": {
+        "System.WorkItemType": kind, "System.State": state, "System.Title": title}}))
+    .unwrap()
+}
+
+fn detail(id: u32, description: &str, format: &str) -> WorkItemDetail {
+    serde_json::from_value(json!({"id": id, "fields": {
+            "System.WorkItemType": "Task", "System.State": "Active",
+            "System.Title": "Fix it", "System.Description": description},
+        "multilineFieldsFormat": {"System.Description": format},
+        "relations": [{"rel": "System.LinkTypes.Hierarchy-Reverse",
+            "url": "https://dev.azure.com/o/g/_apis/wit/workItems/9"}]}))
+    .unwrap()
+}
+
+fn press(state: &mut State, keys: &str) -> Vec<Effect> {
+    keys.chars()
+        .flat_map(|c| {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            state
+                .on_key(KeyEvent::from(code), &context())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// A state with a loaded list of two items.
+fn loaded() -> State {
+    let mut state = State::default();
+    state.on_activate(&context());
+    let wiql = state.wiql();
+    state.on_response(
+        Response::Query {
+            wiql,
+            result: Ok(vec![
+                item(1, "Task", "New", "First"),
+                item(2, "Bug", "Active", "Second"),
+            ]),
+        },
+        &context(),
+    );
+    state
+}
+
+/// The single request behind a confirm prompt.
+fn confirmed(effects: &[Effect]) -> (&str, &Request) {
+    match effects {
+        [Effect::Confirm { prompt, then }] => match then.as_slice() {
+            [Effect::Fetch(app::Request::WorkItems(request))] => (prompt, request),
+            other => panic!("unexpected confirm effects {other:?}"),
+        },
+        other => panic!("expected one confirm, got {other:?}"),
+    }
+}
+
+#[test]
+fn activate_queries_assigned_preset_once() {
+    let mut state = State::default();
+    let effects = state.on_activate(&context());
+    let [Effect::Fetch(app::Request::WorkItems(Request::Query { scope: s, wiql }))] =
+        effects.as_slice()
+    else {
+        panic!("expected a query, got {effects:?}")
+    };
+    assert_eq!(*s, scope());
+    assert!(wiql.contains("[System.TeamProject] = @project"));
+    assert!(wiql.contains("[System.AssignedTo] = @Me"));
+    assert!(wiql.ends_with("ORDER BY [System.ChangedDate] DESC"));
+    assert!(state.on_activate(&context()).is_empty());
+    assert!(State::default().on_activate(&Context::default()).is_empty());
+}
+
+#[test]
+fn preset_key_cycles_queries() {
+    let mut state = loaded();
+    let effects = press(&mut state, "p");
+    assert!(
+        matches!(&effects[..], [Effect::Fetch(app::Request::WorkItems(Request::Query { wiql, .. }))]
+        if wiql.contains("[System.ChangedBy] = @Me AND [System.ChangedDate] >= @Today - 14"))
+    );
+    assert!(state.items.is_empty());
+    press(&mut state, "p");
+    assert_eq!(state.query_title(), "assigned to me");
+}
+
+#[test]
+fn stale_query_responses_are_dropped() {
+    let mut state = loaded();
+    let old = state.wiql();
+    press(&mut state, "p");
+    state.on_response(
+        Response::Query {
+            wiql: old,
+            result: Ok(vec![item(5, "Task", "New", "old")]),
+        },
+        &context(),
+    );
+    assert!(state.items.is_empty());
+    assert!(state.loading);
+}
+
+#[test]
+fn query_error_goes_to_status() {
+    let mut state = State::default();
+    state.on_activate(&context());
+    let wiql = state.wiql();
+    let effects = state.on_response(
+        Response::Query {
+            wiql,
+            result: Err(anyhow::anyhow!("TF51005: bad")),
+        },
+        &context(),
+    );
+    assert_eq!(effects, vec![Effect::Status("error: TF51005: bad".into())]);
+    assert!(!state.loading);
+}
+
+#[test]
+fn filter_and_cursor_pick_the_current_item() {
+    let mut state = loaded();
+    press(&mut state, "j");
+    assert_eq!(state.current_id(), Some(2));
+    press(&mut state, "/firs");
+    assert_eq!(state.hint().as_deref(), Some("/firs█"));
+    // Action keys are filter text while typing.
+    assert!(press(&mut state, "\n").is_empty());
+    assert_eq!(state.current_id(), Some(1));
+}
+
+#[test]
+fn open_and_yank_use_the_web_url() {
+    let mut state = loaded();
+    let url = "https://dev.azure.com/acme/P/_workitems/edit/1".to_string();
+    assert_eq!(press(&mut state, "o"), vec![Effect::Open(url.clone())]);
+    assert_eq!(press(&mut state, "y"), vec![Effect::Yank(url)]);
+}
+
+#[test]
+fn unknown_keys_fall_through_to_app() {
+    let mut state = loaded();
+    assert!(
+        state
+            .on_key(KeyEvent::from(KeyCode::Char('q')), &context())
+            .is_none()
+    );
+    assert!(
+        state
+            .on_key(KeyEvent::from(KeyCode::Char('2')), &context())
+            .is_none()
+    );
+}
+
+#[test]
+fn enter_opens_detail_and_q_returns() {
+    let mut state = loaded();
+    let effects = press(&mut state, "\n");
+    assert_eq!(
+        effects,
+        vec![fetch(Request::Detail {
+            scope: scope(),
+            id: 1
+        })]
+    );
+    state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Ok((detail(1, "line\n".repeat(30).as_str(), "markdown"), vec![])),
+        },
+        &context(),
+    );
+    press(&mut state, "jjj");
+    assert_eq!(state.detail.as_ref().unwrap().scroll, 3);
+    press(&mut state, "k");
+    assert_eq!(state.detail.as_ref().unwrap().scroll, 2);
+    assert!(press(&mut state, "q").is_empty());
+    assert!(state.detail.is_none());
+}
+
+#[test]
+fn open_from_board_loads_detail_and_list() {
+    let mut state = State::default();
+    let effects = state.open(42, &context());
+    assert_eq!(effects.len(), 2);
+    assert_eq!(
+        effects[0],
+        fetch(Request::Detail {
+            scope: scope(),
+            id: 42
+        })
+    );
+    assert_eq!(state.current_id(), Some(42));
+    // A detail response for another item is ignored.
+    state.on_response(
+        Response::Detail {
+            id: 7,
+            result: Ok((detail(7, "", "html"), vec![])),
+        },
+        &context(),
+    );
+    assert!(state.detail.as_ref().unwrap().loaded.is_none());
+}
+
+#[test]
+fn detail_error_closes_detail() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    let effects = state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Err(anyhow::anyhow!("404")),
+        },
+        &context(),
+    );
+    assert_eq!(effects, vec![Effect::Status("error: 404".into())]);
+    assert!(state.detail.is_none());
+}
+
+#[test]
+fn commands_run_wiql_and_open_ids() {
+    let mut state = loaded();
+    let effects = state
+        .on_command("wiql", "[System.State] = 'Active'", &context())
+        .unwrap();
+    assert!(
+        matches!(&effects[..], [Effect::Fetch(app::Request::WorkItems(Request::Query { wiql, .. }))]
+        if wiql.contains("AND ([System.State] = 'Active')"))
+    );
+    assert_eq!(state.query_title(), "wiql");
+    let effects = state.on_command("id", "#77", &context()).unwrap();
+    assert_eq!(
+        effects,
+        vec![fetch(Request::Detail {
+            scope: scope(),
+            id: 77
+        })]
+    );
+    let effects = state.on_command("id", "x", &context()).unwrap();
+    assert!(matches!(&effects[..], [Effect::Status(s)] if s.starts_with("error")));
+    assert!(state.on_command("nope", "", &context()).is_none());
+}
+
+#[test]
+fn state_change_picks_from_fetched_states_behind_confirm() {
+    let mut state = loaded();
+    press(&mut state, "j");
+    let effects = press(&mut state, "s");
+    assert_eq!(
+        effects,
+        vec![fetch(Request::States {
+            scope: scope(),
+            id: 2,
+            kind: "Bug".into()
+        })]
+    );
+    state.on_response(
+        Response::States {
+            id: 2,
+            result: Ok(vec!["New".into(), "Active".into(), "Closed".into()]),
+        },
+        &context(),
+    );
+    assert_eq!(
+        state.picker.as_ref().unwrap().selected,
+        1,
+        "starts on current"
+    );
+    let effects = press(&mut state, "j\n");
+    let (prompt, request) = confirmed(&effects);
+    assert_eq!(prompt, "set #2 to Closed?");
+    assert_eq!(
+        *request,
+        Request::Update {
+            scope: scope(),
+            id: 2,
+            patch: json!([{"op": "add", "path": "/fields/System.State", "value": "Closed"}]),
+            summary: "#2 is now Closed".into(),
+        }
+    );
+    assert!(state.picker.is_none());
+}
+
+#[test]
+fn picker_escape_cancels() {
+    let mut state = loaded();
+    press(&mut state, "n");
+    assert!(press(&mut state, "jq").is_empty());
+    assert!(state.picker.is_none());
+}
+
+#[test]
+fn assign_to_me_is_confirmed() {
+    let mut state = loaded();
+    let effects = press(&mut state, "a");
+    let (prompt, request) = confirmed(&effects);
+    assert_eq!(prompt, "assign #1 to you?");
+    assert_eq!(
+        *request,
+        Request::AssignToMe {
+            scope: scope(),
+            id: 1
+        }
+    );
+}
+
+#[test]
+fn comment_opens_editor_then_confirms() {
+    let mut state = loaded();
+    let effects = press(&mut state, "c");
+    let edit = Edit::Comment { id: 1 };
+    assert_eq!(
+        effects,
+        vec![Effect::Edit {
+            text: String::new(),
+            purpose: EditPurpose::WorkItems(edit.clone()),
+        }]
+    );
+    let effects = state.on_edited(edit, "looks good".into(), &context());
+    let (prompt, request) = confirmed(&effects);
+    assert_eq!(prompt, "add comment to #1?");
+    assert_eq!(
+        *request,
+        Request::Comment {
+            scope: scope(),
+            id: 1,
+            text: "looks good".into()
+        }
+    );
+}
+
+#[test]
+fn edit_waits_for_detail_and_keeps_format() {
+    let mut state = loaded();
+    let effects = press(&mut state, "e");
+    assert_eq!(
+        effects[0],
+        fetch(Request::Detail {
+            scope: scope(),
+            id: 1
+        })
+    );
+    let effects = state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Ok((detail(1, "<p>old</p>", "html"), vec![])),
+        },
+        &context(),
+    );
+    let edit = Edit::Content {
+        id: 1,
+        markdown: false,
+    };
+    assert_eq!(
+        effects,
+        vec![Effect::Edit {
+            text: "Fix it\n\n<p>old</p>".into(),
+            purpose: EditPurpose::WorkItems(edit.clone()),
+        }]
+    );
+    let effects = state.on_edited(edit, "New title\n\n<p>new</p>".into(), &context());
+    let (prompt, request) = confirmed(&effects);
+    assert_eq!(prompt, "save title and description of #1?");
+    assert_eq!(
+        *request,
+        Request::Update {
+            scope: scope(),
+            id: 1,
+            patch: content_patch("New title", "<p>new</p>", false),
+            summary: "#1 saved".into(),
+        }
+    );
+}
+
+#[test]
+fn edit_in_loaded_markdown_detail_opens_editor_directly() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Ok((detail(1, "**md**", "markdown"), vec![])),
+        },
+        &context(),
+    );
+    let effects = press(&mut state, "e");
+    assert!(matches!(
+        &effects[..],
+        [Effect::Edit {
+            purpose: EditPurpose::WorkItems(Edit::Content {
+                id: 1,
+                markdown: true
+            }),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn empty_title_is_rejected() {
+    let mut state = loaded();
+    let effects = state.on_edited(
+        Edit::Create {
+            kind: "Task".into(),
+        },
+        "\n\nonly description".into(),
+        &context(),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Status("error: title is empty".into())]
+    );
+}
+
+#[test]
+fn new_item_picks_type_then_editor_then_confirm() {
+    let mut state = loaded();
+    assert!(press(&mut state, "n").is_empty());
+    let effects = press(&mut state, "j\n");
+    let edit = Edit::Create {
+        kind: "Task".into(),
+    };
+    assert_eq!(
+        effects,
+        vec![Effect::Edit {
+            text: String::new(),
+            purpose: EditPurpose::WorkItems(edit.clone()),
+        }]
+    );
+    let effects = state.on_edited(edit, "Write docs\n\n- one\n- two".into(), &context());
+    let (prompt, request) = confirmed(&effects);
+    assert_eq!(prompt, "create Task \"Write docs\"?");
+    assert_eq!(
+        *request,
+        Request::Create {
+            scope: scope(),
+            kind: "Task".into(),
+            patch: content_patch("Write docs", "- one\n- two", true),
+        }
+    );
+}
+
+#[test]
+fn save_refreshes_list_and_open_detail() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    let effects = state.on_response(Response::Saved(Ok((1, "#1 saved".into()))), &context());
+    assert_eq!(effects[0], Effect::Status("#1 saved".into()));
+    assert!(effects.contains(&fetch(Request::Detail {
+        scope: scope(),
+        id: 1
+    })));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Fetch(app::Request::WorkItems(Request::Query { .. }))
+    )));
+    let effects = state.on_response(Response::Saved(Err(anyhow::anyhow!("denied"))), &context());
+    assert_eq!(effects, vec![Effect::Status("error: denied".into())]);
+}
+
+#[test]
+fn create_opens_the_new_item() {
+    let mut state = loaded();
+    let effects = state.on_response(Response::Created(Ok(99)), &context());
+    assert_eq!(effects[0], Effect::Status("created #99".into()));
+    assert!(effects.contains(&fetch(Request::Detail {
+        scope: scope(),
+        id: 99
+    })));
+    assert_eq!(state.current_id(), Some(99));
+}
+
+#[test]
+fn splits_editor_buffer() {
+    assert_eq!(
+        split_content("Title\n\nBody\n  indented\n"),
+        ("Title", "Body\n  indented")
+    );
+    assert_eq!(split_content(" Title only "), ("Title only", ""));
+    assert_eq!(split_content("T\r\n\r\nB"), ("T", "B"));
+}
+
+#[test]
+fn renders_html_and_keeps_markdown() {
+    assert_eq!(render("**bold**", true), "**bold**");
+    assert_eq!(render("<div>a&amp;b</div>", false).trim(), "a&b");
+    assert_eq!(short_date("2026-07-14T08:24:27.057Z"), "2026-07-14 08:24");
+    assert_eq!(short_name("Doe Jane (ACME-XY)"), "Doe Jane");
+    assert_eq!(short_name("Doe Jane"), "Doe Jane");
+    assert_eq!(unescape("&quot;a&quot; &amp;lt; b"), "\"a\" &lt; b");
+}
+
+#[test]
+fn detail_lines_show_fields_relations_and_comments() {
+    let comment: Comment = serde_json::from_value(json!({"text": "<b>hi</b>",
+        "format": "html", "createdBy": {"displayName": "Doe Jane"},
+        "createdDate": "2026-07-14T08:24:27.057Z"}))
+    .unwrap();
+    let detail = Detail {
+        id: 1,
+        loaded: Some((detail(1, "desc", "markdown"), vec![comment])),
+        scroll: 0,
+        edit_when_loaded: false,
+    };
+    let text: Vec<String> = detail_lines(&detail)
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+    assert_eq!(text[0], "Fix it");
+    assert!(text.iter().any(|line| line.ends_with("Parent  #9")));
+    assert!(text.contains(&"desc".to_string()));
+    assert!(text.contains(&"Comments (1)".to_string()));
+    assert!(
+        text.iter()
+            .any(|line| line.starts_with("Doe Jane  2026-07-14 08:24"))
+    );
+    assert!(text.iter().any(|line| line.contains("hi")));
+}
