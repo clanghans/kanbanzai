@@ -174,7 +174,7 @@ pub struct App {
     pub projects: Vec<Project>,
     pub status: String,
     pub pending: usize,
-    /// Set by `main` from the client after every loop iteration.
+    /// Set through `set_online` by `main` after every loop iteration.
     pub online: bool,
     /// `fetched_at` of the cached data currently shown, until live data replaces it.
     pub cached_at: Option<i64>,
@@ -304,12 +304,8 @@ impl App {
         if generation != self.generation {
             return Vec::new();
         }
-        match source {
-            Source::Cache { fetched_at } => {
-                self.cached_at = Some(self.cached_at.map_or(fetched_at, |at| at.min(fetched_at)))
-            }
-            Source::Live if self.online && self.pending == 0 => self.cached_at = None,
-            Source::Live => {}
+        if let Source::Cache { fetched_at } = source {
+            self.cached_at = Some(self.cached_at.map_or(fetched_at, |at| at.min(fetched_at)));
         }
         let context = &self.context;
         let effects = match response {
@@ -330,6 +326,15 @@ impl App {
             Response::PullRequests(response) => self.pull_requests.on_response(response, context),
         };
         self.route(effects)
+    }
+
+    /// `main` calls this after each batch of responses. Live data replaces the
+    /// cached data only once every request has finished while online.
+    pub fn set_online(&mut self, online: bool) {
+        self.online = online;
+        if online && self.pending == 0 {
+            self.cached_at = None;
+        }
     }
 
     /// `text` is `None` when the editor failed or the user left the buffer empty/unchanged.
@@ -714,6 +719,9 @@ mod tests {
         );
         assert_eq!(app.cached_at, Some(100));
         app.on_response(0, Source::Live, Response::Projects(Ok(vec![])));
+        app.set_online(false);
+        assert_eq!(app.cached_at, Some(100), "offline keeps the cache age");
+        app.set_online(true);
         assert_eq!(app.cached_at, None);
     }
 }

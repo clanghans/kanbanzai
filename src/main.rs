@@ -100,7 +100,7 @@ fn run(
         for (generation, source, response) in receiver.try_iter() {
             queue.extend(app.on_response(generation, source, response));
         }
-        app.online = client.online();
+        app.set_online(client.online());
         if !queue.is_empty() {
             continue;
         }
