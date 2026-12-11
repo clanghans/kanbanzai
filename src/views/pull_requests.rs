@@ -12,7 +12,7 @@ use crate::api::pull_requests::{Detail, PullRequest};
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, EditPurpose, Effect};
 use crate::nav::ListNav;
-use crate::ui::{ACCENT, MUTED, SELECTED, age, panel, popup, popup_block};
+use crate::ui::{ACCENT, MUTED, SELECTED, age, panel, popup, popup_block, short_name};
 
 const HALF_PAGE: u16 = 10;
 
@@ -560,7 +560,7 @@ impl State {
                 Line::from(pull_request.pull_request_id.to_string()),
                 Line::from(pull_request.repository.name.as_str()),
                 Line::from(pull_request.title.as_str()),
-                Line::from(pull_request.created_by.display_name.as_str()),
+                Line::from(short_name(&pull_request.created_by.display_name)),
                 Line::from(branch(&pull_request.target_ref_name)),
                 Line::from(Span::styled(mine, Style::new().fg(color))),
                 Line::from(vote_summary(pull_request)),
@@ -577,12 +577,23 @@ impl State {
             frame.render_widget(Paragraph::new(text).dim().block(block.clone()), area);
             return;
         }
+        // Sized to the content: `Max` columns would take their full width from the title.
+        let widest = |cap: u16, text: &dyn Fn(&PullRequest) -> String| {
+            let width = visible
+                .iter()
+                .map(|index| text(&self.rows[*index].1).chars().count())
+                .max()
+                .unwrap_or(0);
+            (width as u16).clamp(6, cap)
+        };
         let widths = [
             Constraint::Length(6),
-            Constraint::Max(24),
+            Constraint::Length(widest(24, &|pr| pr.repository.name.clone())),
             Constraint::Fill(1),
-            Constraint::Max(24),
-            Constraint::Max(20),
+            Constraint::Length(widest(22, &|pr| {
+                short_name(&pr.created_by.display_name).to_string()
+            })),
+            Constraint::Length(widest(20, &|pr| branch(&pr.target_ref_name).to_string())),
             Constraint::Length(4),
             Constraint::Length(6),
             Constraint::Length(5),
@@ -663,7 +674,7 @@ fn detail_lines(
             Span::styled(
                 format!(
                     "  by {}, {} ago{}",
-                    pull_request.created_by.display_name,
+                    short_name(&pull_request.created_by.display_name),
                     age(&pull_request.creation_date, now),
                     if pull_request.is_draft { ", draft" } else { "" }
                 ),
@@ -678,7 +689,7 @@ fn detail_lines(
         lines.push(Line::from(vec![
             Span::styled(format!("  {symbol:<3}"), Style::new().fg(color)),
             Span::raw(format!("{:<26}", vote_label(reviewer.vote))),
-            Span::raw(reviewer.display_name.clone()),
+            Span::raw(short_name(&reviewer.display_name).to_string()),
             Span::styled(
                 if reviewer.is_required {
                     " (required)"
@@ -730,7 +741,7 @@ fn detail_lines(
             let mut content = comment.content.lines();
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("    {}: ", comment.author.display_name),
+                    format!("    {}: ", short_name(&comment.author.display_name)),
                     Style::new().fg(Color::Cyan),
                 ),
                 Span::raw(content.next().unwrap_or("").to_string()),
