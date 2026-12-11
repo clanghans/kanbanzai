@@ -257,7 +257,8 @@ impl App {
         let effects = match response {
             Response::Me(Ok(me)) => {
                 self.context.me = Some(me);
-                Vec::new()
+                // Views that need `me` (e.g. "my PRs") wait for it in `on_activate`.
+                return self.activate();
             }
             Response::Projects(Ok(projects)) => {
                 self.projects = projects;
