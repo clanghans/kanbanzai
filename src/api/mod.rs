@@ -318,7 +318,7 @@ enum Access {
 }
 
 /// The org is part of the URL. The PAT is not part of the key: one cache per user.
-fn cache_key(method: &Method, url: &str, body: Option<&serde_json::Value>) -> String {
+pub fn cache_key(method: &Method, url: &str, body: Option<&serde_json::Value>) -> String {
     match body {
         Some(body) => format!("{method} {url}\n{body}"),
         None => format!("{method} {url}"),
