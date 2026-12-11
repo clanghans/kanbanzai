@@ -15,7 +15,7 @@ use crate::api::work_items::{LIST_FIELDS, State as WorkItemState, WorkItem, fiel
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, Effect};
 use crate::nav::ListNav;
-use crate::ui::{ACCENT, MUTED, SELECTED, panel, popup, popup_block};
+use crate::ui::{ACCENT, MUTED, SELECTED, panel, popup, popup_block, short_name, truncate};
 
 /// Column order. `Removed` states never get a column.
 const CATEGORIES: [&str; 4] = ["Proposed", "InProgress", "Resolved", "Completed"];
@@ -233,13 +233,11 @@ fn column_window(selected: usize, count: usize, width: u16) -> Range<usize> {
     start..(start + visible).min(count)
 }
 
-/// "Doe Jane (ACME/XY)" → "DJ".
-fn initials(name: &str) -> String {
-    name.split_whitespace()
-        .filter(|word| !word.starts_with('('))
-        .filter_map(|word| word.chars().next())
-        .take(3)
-        .collect()
+fn is_mine(item: &WorkItem, context: &Context) -> bool {
+    context
+        .me
+        .as_ref()
+        .is_some_and(|me| item.assigned_to_id().eq_ignore_ascii_case(&me.id))
 }
 
 fn kind_color(kind: &str) -> Color {
@@ -370,11 +368,10 @@ impl State {
         let Some(name) = self.columns.get(column) else {
             return Vec::new();
         };
-        let me = context.me.as_ref().map(|me| me.name.as_str());
         self.items
             .iter()
             .filter(|item| item.state() == name)
-            .filter(|item| !self.only_mine || Some(item.assigned_to()) == me)
+            .filter(|item| !self.only_mine || is_mine(item, context))
             .filter(|item| !(self.hide_parents && self.parents.contains(&item.id)))
             .filter(|item| self.nav.matches(&format!("{} {}", item.id, item.title())))
             .collect()
@@ -752,20 +749,26 @@ impl State {
                 } else {
                     ""
                 };
+                let id = format!(" #{}{parent} ", item.id);
+                let name_width = width.saturating_sub(1 + id.chars().count());
+                let (name, style) = match assignee {
+                    "" => ("—".to_string(), Style::new().fg(MUTED)),
+                    _ if is_mine(item, context) => (
+                        truncate(short_name(assignee), name_width),
+                        Style::new().fg(ACCENT).bold(),
+                    ),
+                    _ => (
+                        truncate(short_name(assignee), name_width),
+                        Style::new().fg(Color::Cyan),
+                    ),
+                };
                 let header = Line::from(vec![
                     Span::styled(
                         kind.chars().next().unwrap_or('?').to_string(),
                         Style::new().fg(kind_color(kind)).bold(),
                     ),
-                    Span::raw(format!(" #{}{parent} ", item.id)),
-                    Span::styled(
-                        if assignee.is_empty() {
-                            "-".into()
-                        } else {
-                            initials(assignee)
-                        },
-                        Style::new().fg(Color::Cyan),
-                    ),
+                    Span::raw(id),
+                    Span::styled(name, style),
                 ]);
                 let title: String = item.title().chars().take(width).collect();
                 ListItem::new(vec![header, Line::from(format!("  {title}"))])
@@ -812,13 +815,20 @@ mod tests {
     use crate::api::Me;
     use crate::api::board::tests::iterations;
 
+    const ME: &str = "Doe Jane (ACME-XY)";
+
     fn item(id: u32, kind: &str, state: &str, title: &str, assignee: &str) -> WorkItem {
         let mut fields = serde_json::Map::new();
         fields.insert("System.WorkItemType".into(), json!(kind));
         fields.insert("System.State".into(), json!(state));
         fields.insert("System.Title".into(), json!(title));
         if !assignee.is_empty() {
-            fields.insert("System.AssignedTo".into(), json!({"displayName": assignee}));
+            // Real ADO spelling: "Last First (Unit)", matched to `me` by id only.
+            let id = if assignee == ME { "1" } else { "someone-else" };
+            fields.insert(
+                "System.AssignedTo".into(),
+                json!({"displayName": assignee, "id": id}),
+            );
         }
         WorkItem {
             id,
@@ -891,9 +901,9 @@ mod tests {
                 iteration_id: "b".into(),
                 result: Ok(Items {
                     work_items: vec![
-                        item(1, "User Story", "New", "Plan the thing", "Jane Doe"),
+                        item(1, "User Story", "New", "Plan the thing", ME),
                         item(2, "User Story", "Active", "Build it", "Max Muster"),
-                        item(3, "User Story", "Active", "Test it", "Jane Doe"),
+                        item(3, "User Story", "Active", "Test it", ME),
                         item(4, "Bug", "Triage", "It broke", ""),
                         item(5, "User Story", "Removed", "Dropped", ""),
                         item(6, "Bug", "Resolved", "Fixed it", ""),
@@ -1277,13 +1287,7 @@ mod tests {
         let effects = state.on_response(
             Response::Moved {
                 id: 1,
-                result: Ok(item(
-                    1,
-                    "User Story",
-                    "Active",
-                    "Plan the thing",
-                    "Jane Doe",
-                )),
+                result: Ok(item(1, "User Story", "Active", "Plan the thing", ME)),
             },
             &context(),
         );
@@ -1405,8 +1409,11 @@ mod tests {
     }
 
     #[test]
-    fn initials_skip_department_suffix() {
-        assert_eq!(initials("Doe Jane (ACME/XY)"), "DJ");
-        assert_eq!(initials("Prince"), "P");
+    fn mine_is_matched_by_id_not_by_spelling() {
+        let mine = item(1, "Task", "New", "x", ME);
+        let other = item(2, "Task", "New", "x", "Jane Doe");
+        assert_eq!(context().me.unwrap().name, "Jane Doe");
+        assert!(is_mine(&mine, &context()));
+        assert!(!is_mine(&other, &context()));
     }
 }

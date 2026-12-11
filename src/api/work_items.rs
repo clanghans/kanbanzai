@@ -62,6 +62,15 @@ impl WorkItem {
     pub fn assigned_to(&self) -> &str {
         self.person("System.AssignedTo")
     }
+
+    /// Identity id of the assignee. Compare people by id: ADO spells the same person
+    /// differently in identities ("Jane Doe") and work items ("Doe Jane (ACME-XY)").
+    pub fn assigned_to_id(&self) -> &str {
+        self.fields
+            .get("System.AssignedTo")
+            .and_then(|value| value["id"].as_str())
+            .unwrap_or("")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

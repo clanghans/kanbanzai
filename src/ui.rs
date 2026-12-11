@@ -196,6 +196,20 @@ fn draw_project_picker(frame: &mut Frame, app: &App, selected: usize) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// Drops the org unit suffix: `Doe Jane (ACME-XY)` to `Doe Jane`.
+pub fn short_name(name: &str) -> &str {
+    name.split(" (").next().unwrap_or(name)
+}
+
+/// Cuts `text` to `width` characters, marking the cut with `…`.
+pub fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
 /// Frame for a view's main pane. Accent border when it has focus.
 pub fn panel<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
     Block::bordered()
@@ -271,5 +285,12 @@ mod tests {
             line.contains("○ offline · cached 14m ago  VRTE-Adaptive"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn truncate_marks_cut_text() {
+        assert_eq!(truncate("Langhans Chris", 20), "Langhans Chris");
+        assert_eq!(truncate("Langhans Chris", 8), "Langhan…");
+        assert_eq!(truncate("ab", 0), "…");
     }
 }

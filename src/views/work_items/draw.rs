@@ -100,10 +100,7 @@ pub(super) fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Drops the org unit suffix: `Doe Jane (ACME-XY)` to `Doe Jane`.
-pub(super) fn short_name(name: &str) -> &str {
-    name.split(" (").next().unwrap_or(name)
-}
+pub(super) use crate::ui::short_name;
 
 /// `2026-07-14T08:24:27.057Z` to `2026-07-14 08:24`.
 pub(super) fn short_date(date: &str) -> String {
