@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod nav;
+mod settings;
 mod ui;
 mod views;
 
@@ -49,7 +50,7 @@ fn run(
     team: Option<String>,
 ) -> Result<()> {
     let (sender, receiver) = mpsc::channel::<(u64, Response)>();
-    let (mut app, effects) = App::new(orgs, project, team);
+    let (mut app, effects) = App::new(orgs, project, team, settings::Teams::load());
     let mut queue = VecDeque::from(effects);
 
     loop {
@@ -69,12 +70,20 @@ fn run(
                         app.status = format!("error: {error:#}");
                     }
                 }
+                Effect::SaveTeams(teams) => {
+                    if let Err(error) = teams.save() {
+                        app.status = format!("error: team not remembered: {error:#}");
+                    }
+                }
                 Effect::Yank(text) => {
                     copy_to_clipboard(&text)?;
                     app.status = format!("copied {text}");
                 }
                 // `App::route` consumes these before they reach the loop.
-                Effect::Confirm { .. } | Effect::OpenWorkItem(_) | Effect::Status(_) => {}
+                Effect::Confirm { .. }
+                | Effect::OpenWorkItem(_)
+                | Effect::Status(_)
+                | Effect::SetTeam(_) => {}
             }
         }
         for (generation, response) in receiver.try_iter() {

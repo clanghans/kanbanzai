@@ -1,6 +1,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::api::{Me, Project, Scope};
+use crate::settings::Teams;
 use crate::views::{board, pull_requests, work_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,10 @@ pub enum Effect {
     /// Jump to the work items view and show this item's detail.
     OpenWorkItem(u32),
     Status(String),
+    /// Use this board team from now on and remember it for the project.
+    SetTeam(String),
+    /// Persist the remembered teams (`main` writes the settings file).
+    SaveTeams(Teams),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,16 +147,21 @@ pub struct App {
     pub work_items: work_items::State,
     pub board: board::State,
     pub pull_requests: pull_requests::State,
+    /// Board team per org and project, loaded from and saved to the settings file.
+    pub teams: Teams,
 }
 
 impl App {
-    /// Returns the app plus the requests to fire on startup.
+    /// Returns the app plus the requests to fire on startup. `team` (from `ADO_TEAM`)
+    /// wins over the remembered team of the start project.
     pub fn new(
         orgs: Vec<String>,
         project: Option<String>,
         team: Option<String>,
+        teams: Teams,
     ) -> (Self, Vec<Effect>) {
         let org = orgs.first().cloned().unwrap_or_default();
+        let team = team.or_else(|| teams.get(&org, project.as_deref()?));
         let mut app = App {
             tab: Tab::WorkItems,
             mode: Mode::Normal,
@@ -170,6 +180,7 @@ impl App {
             work_items: Default::default(),
             board: Default::default(),
             pull_requests: Default::default(),
+            teams,
         };
         let effects = app.connect();
         (app, effects)
@@ -204,9 +215,26 @@ impl App {
 
     fn set_project(&mut self, project: String) -> Vec<Effect> {
         self.status = format!("project: {project}");
+        self.context.team = self.teams.get(&self.context.org, &project);
         self.context.project = Some(project);
         self.reset_views();
         self.activate()
+    }
+
+    fn set_team(&mut self, team: String) -> Vec<Effect> {
+        self.status = format!("team: {team}");
+        if let Some(project) = &self.context.project {
+            self.teams.set(&self.context.org, project, &team);
+        }
+        self.context.team = Some(team);
+        // No generation bump: other views keep their requests. The board drops
+        // iteration answers for a team that is no longer selected.
+        self.board = Default::default();
+        let mut effects = vec![Effect::SaveTeams(self.teams.clone())];
+        if self.tab == Tab::Board {
+            effects.extend(self.activate());
+        }
+        effects
     }
 
     fn activate(&mut self) -> Vec<Effect> {
@@ -240,9 +268,12 @@ impl App {
                     out.extend(self.route(opened));
                 }
                 Effect::Status(status) => self.status = status,
-                Effect::Quit | Effect::Edit { .. } | Effect::Open(_) | Effect::Yank(_) => {
-                    out.push(effect)
-                }
+                Effect::SetTeam(team) => out.extend(self.set_team(team)),
+                Effect::Quit
+                | Effect::Edit { .. }
+                | Effect::Open(_)
+                | Effect::Yank(_)
+                | Effect::SaveTeams(_) => out.push(effect),
             }
         }
         out
@@ -426,19 +457,13 @@ impl App {
             }
             ("project", project) => self.set_project(project.to_string()),
             ("team", "") => {
-                self.status = format!(
-                    "team: {}",
-                    self.context.team.as_deref().unwrap_or("<board picks one>")
-                );
-                Vec::new()
+                self.tab = Tab::Board;
+                let mut effects = self.activate();
+                let picker = self.board.open_team_picker(&self.context);
+                effects.extend(self.route(picker));
+                effects
             }
-            ("team", team) => {
-                self.context.team = Some(team.to_string());
-                self.status = format!("team: {team}");
-                self.generation += 1;
-                self.board = Default::default();
-                self.activate()
-            }
+            ("team", team) => self.set_team(team.to_string()),
             ("", _) => Vec::new(),
             (unknown, _) => {
                 let context = &self.context;
@@ -484,12 +509,18 @@ mod tests {
     }
 
     fn app_with_project() -> App {
-        App::new(vec!["org-a".into()], Some("P".into()), None).0
+        App::new(
+            vec!["org-a".into()],
+            Some("P".into()),
+            None,
+            Teams::default(),
+        )
+        .0
     }
 
     #[test]
     fn startup_without_project_fetches_projects_and_opens_picker() {
-        let (app, effects) = App::new(vec!["org-a".into()], None, None);
+        let (app, effects) = App::new(vec!["org-a".into()], None, None, Teams::default());
         assert_eq!(app.mode, Mode::ProjectPicker { selected: 0 });
         assert!(effects.contains(&Effect::Fetch(Request::Projects {
             org: "org-a".into()
@@ -505,7 +536,12 @@ mod tests {
 
     #[test]
     fn startup_with_project_fetches_identity() {
-        let (app, effects) = App::new(vec!["org-a".into()], Some("P".into()), None);
+        let (app, effects) = App::new(
+            vec!["org-a".into()],
+            Some("P".into()),
+            None,
+            Teams::default(),
+        );
         assert_eq!(app.mode, Mode::Normal);
         assert!(effects.contains(&Effect::Fetch(Request::Me {
             org: "org-a".into()
@@ -514,7 +550,7 @@ mod tests {
 
     #[test]
     fn picker_selects_project_with_vim_keys() {
-        let (mut app, _) = App::new(vec!["org-a".into()], None, None);
+        let (mut app, _) = App::new(vec!["org-a".into()], None, None, Teams::default());
         app.on_response(
             0,
             Response::Projects(Ok(vec![
@@ -609,5 +645,49 @@ mod tests {
         let purpose = EditPurpose::WorkItems(work_items::Edit::Comment { id: 1 });
         assert!(app.on_edited(purpose, None).is_empty());
         assert!(app.status.starts_with("edit cancelled"));
+    }
+
+    #[test]
+    fn remembered_team_is_used_for_its_project() {
+        let mut teams = Teams::default();
+        teams.set("org-a", "P", "Platform");
+        teams.set("org-a", "Q", "Quality");
+        let (mut app, _) = App::new(vec!["org-a".into()], Some("P".into()), None, teams.clone());
+        assert_eq!(app.context.team.as_deref(), Some("Platform"));
+        press(&mut app, ":project Q\n");
+        assert_eq!(app.context.team.as_deref(), Some("Quality"));
+        press(&mut app, ":project R\n");
+        assert_eq!(app.context.team, None);
+
+        let (app, _) = App::new(
+            vec!["org-a".into()],
+            Some("P".into()),
+            Some("Env".into()),
+            teams,
+        );
+        assert_eq!(app.context.team.as_deref(), Some("Env"));
+    }
+
+    #[test]
+    fn setting_a_team_remembers_and_saves_it() {
+        let mut app = app_with_project();
+        let effects = press(&mut app, ":team Platform Team\n");
+        assert_eq!(app.context.team.as_deref(), Some("Platform Team"));
+        assert_eq!(
+            app.teams.get("org-a", "P").as_deref(),
+            Some("Platform Team")
+        );
+        assert!(effects.contains(&Effect::SaveTeams(app.teams.clone())));
+    }
+
+    #[test]
+    fn team_command_without_name_opens_the_picker_on_the_board() {
+        let mut app = app_with_project();
+        let effects = press(&mut app, ":team\n");
+        assert_eq!(app.tab, Tab::Board);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Fetch(Request::Board(board::Request::Teams { .. }))
+        )));
     }
 }

@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Clear, List, ListItem, ListState, Paragraph};
 use serde_json::{Value, json};
 
 use crate::api::board::{Iteration, today};
@@ -15,7 +15,7 @@ use crate::api::work_items::{LIST_FIELDS, State as WorkItemState, WorkItem, fiel
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, Effect};
 use crate::nav::ListNav;
-use crate::ui::{ACCENT, MUTED, SELECTED, panel};
+use crate::ui::{ACCENT, MUTED, SELECTED, panel, popup, popup_block};
 
 /// Column order. `Removed` states never get a column.
 const CATEGORIES: [&str; 4] = ["Proposed", "InProgress", "Resolved", "Completed"];
@@ -25,8 +25,14 @@ const COLUMN_WIDTH: u16 = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    /// Resolves the team (first of mine if `None`) and lists its iterations.
-    Iterations { scope: Scope, team: Option<String> },
+    /// Teams to choose from: mine first, then the rest of the project.
+    Teams {
+        scope: Scope,
+    },
+    Iterations {
+        scope: Scope,
+        team: String,
+    },
     Items {
         scope: Scope,
         team: String,
@@ -40,6 +46,7 @@ pub enum Request {
 }
 
 pub enum Response {
+    Teams(Result<Vec<TeamChoice>>),
     Iterations(Result<(String, Vec<Iteration>)>),
     Items {
         iteration_id: String,
@@ -51,6 +58,12 @@ pub enum Response {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamChoice {
+    pub name: String,
+    pub mine: bool,
+}
+
 pub struct Items {
     work_items: Vec<WorkItem>,
     parents: HashSet<u32>,
@@ -60,9 +73,12 @@ pub struct Items {
 
 pub fn execute(client: &Client, request: Request) -> Response {
     match request {
-        Request::Iterations { scope, team } => {
-            Response::Iterations(load_iterations(client, &scope, team))
-        }
+        Request::Teams { scope } => Response::Teams(load_teams(client, &scope)),
+        Request::Iterations { scope, team } => Response::Iterations(
+            client
+                .iterations(&scope, &team)
+                .map(|iterations| (team, iterations)),
+        ),
         Request::Items {
             scope,
             team,
@@ -78,39 +94,34 @@ pub fn execute(client: &Client, request: Request) -> Response {
     }
 }
 
-fn load_iterations(
-    client: &Client,
-    scope: &Scope,
-    team: Option<String>,
-) -> Result<(String, Vec<Iteration>)> {
-    if let Some(team) = team {
-        let iterations = client.iterations(scope, &team)?;
-        return Ok((team, iterations));
-    }
-    // The first team with an iteration covering today. Membership order says nothing
-    // about which team runs real sprints (e.g. a PI-only planning team comes first).
-    let today = today();
-    let mut first = None;
-    let mut last_error = None;
-    for team in client.my_teams(scope)? {
-        // A team without iterations (e.g. a program-level team) must not stop the search.
-        let iterations = match client.iterations(scope, &team.name) {
-            Ok(iterations) => iterations,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-        if iterations.iter().any(|iteration| iteration.covers(&today)) {
-            return Ok((team.name, iterations));
-        }
-        first.get_or_insert((team.name, iterations));
-    }
-    match (first, last_error) {
-        (Some(first), _) => Ok(first),
-        (None, Some(error)) => Err(error),
-        (None, None) => bail!("you are in no team of this project, use :team <name>"),
-    }
+fn load_teams(client: &Client, scope: &Scope) -> Result<Vec<TeamChoice>> {
+    let mine: Vec<String> = client
+        .my_teams(scope)?
+        .into_iter()
+        .map(|team| team.name)
+        .collect();
+    let mut all: Vec<String> = client
+        .teams(scope)?
+        .into_iter()
+        .map(|team| team.name)
+        .collect();
+    all.sort_by_key(|name| name.to_lowercase());
+    Ok(team_choices(mine, all))
+}
+
+/// My teams first (in ADO's order), then the others alphabetically, no duplicates.
+fn team_choices(mine: Vec<String>, all: Vec<String>) -> Vec<TeamChoice> {
+    let others: Vec<String> = all
+        .into_iter()
+        .filter(|name| !mine.contains(name))
+        .collect();
+    let mine = mine.into_iter().map(|name| TeamChoice { name, mine: true });
+    mine.chain(
+        others
+            .into_iter()
+            .map(|name| TeamChoice { name, mine: false }),
+    )
+    .collect()
 }
 
 fn load_items(client: &Client, scope: &Scope, team: &str, iteration_id: &str) -> Result<Items> {
@@ -261,6 +272,11 @@ pub struct State {
     only_mine: bool,
     hide_parents: bool,
     loading: bool,
+    /// Teams for the picker, loaded on first use.
+    teams: Vec<TeamChoice>,
+    teams_loading: bool,
+    /// Cursor of the open team popup. Opened when no team is known, or with `t`.
+    team_picker: Option<usize>,
 }
 
 impl State {
@@ -269,18 +285,62 @@ impl State {
         if self.requested {
             return Vec::new();
         }
+        if context.team.is_none() {
+            // Never guess the team: membership order says nothing about which one you work in.
+            self.requested = true;
+            return self.open_team_picker(context);
+        }
         self.load_iterations(context)
     }
 
-    fn load_iterations(&mut self, context: &Context) -> Vec<Effect> {
+    /// Shows the team popup, loading the team list on first use.
+    pub fn open_team_picker(&mut self, context: &Context) -> Vec<Effect> {
+        let current = context.team.as_deref();
+        self.team_picker = Some(
+            self.teams
+                .iter()
+                .position(|team| Some(team.name.as_str()) == current)
+                .unwrap_or(0),
+        );
+        if !self.teams.is_empty() || self.teams_loading {
+            return Vec::new();
+        }
         let Some(scope) = context.scope() else {
             return Vec::new();
         };
+        self.teams_loading = true;
+        vec![fetch(Request::Teams { scope })]
+    }
+
+    fn load_iterations(&mut self, context: &Context) -> Vec<Effect> {
+        let (Some(scope), Some(team)) = (context.scope(), context.team.clone()) else {
+            return Vec::new();
+        };
         self.requested = true;
-        vec![fetch(Request::Iterations {
-            scope,
-            team: context.team.clone(),
-        })]
+        vec![fetch(Request::Iterations { scope, team })]
+    }
+
+    fn on_team_picker_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(selected) = &mut self.team_picker else {
+            return Vec::new();
+        };
+        let last = self.teams.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => *selected = (*selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => *selected = 0,
+            KeyCode::Char('G') | KeyCode::End => *selected = last,
+            KeyCode::Enter => {
+                if let Some(team) = self.teams.get(*selected) {
+                    let team = team.name.clone();
+                    self.team_picker = None;
+                    return vec![Effect::SetTeam(team)];
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.team_picker = None,
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn load_items(&mut self, context: &Context) -> Vec<Effect> {
@@ -373,11 +433,17 @@ impl State {
 
     /// `None` = not consumed, `App` applies global keys (q, ?, :, 1-3, Tab).
     pub fn on_key(&mut self, key: KeyEvent, context: &Context) -> Option<Vec<Effect>> {
-        let scope = context.scope()?;
+        if self.team_picker.is_some() {
+            return Some(self.on_team_picker_key(key));
+        }
         if self.nav.filtering {
             self.nav.on_key(key, 0);
             return Some(Vec::new());
         }
+        if key.code == KeyCode::Char('t') {
+            return Some(self.open_team_picker(context));
+        }
+        let scope = context.scope()?;
         let effects = match key.code {
             KeyCode::Char('h') | KeyCode::Left => {
                 self.select_column(self.column.saturating_sub(1), context);
@@ -431,6 +497,31 @@ impl State {
 
     pub fn on_response(&mut self, response: Response, context: &Context) -> Vec<Effect> {
         match response {
+            Response::Teams(Ok(teams)) => {
+                self.teams_loading = false;
+                self.teams = teams;
+                if self.teams.is_empty() {
+                    self.team_picker = None;
+                    return vec![Effect::Status("this project has no teams".into())];
+                }
+                let current = context.team.as_deref();
+                if let Some(selected) = &mut self.team_picker {
+                    *selected = self
+                        .teams
+                        .iter()
+                        .position(|team| Some(team.name.as_str()) == current)
+                        .unwrap_or(0);
+                }
+                Vec::new()
+            }
+            Response::Teams(Err(error)) => {
+                self.teams_loading = false;
+                vec![Effect::Status(format!("error: {error:#}"))]
+            }
+            // A late answer for a team that is no longer selected.
+            Response::Iterations(Ok((team, _))) if context.team.as_ref() != Some(&team) => {
+                Vec::new()
+            }
             Response::Iterations(Ok((team, iterations))) => {
                 self.iteration = pick_iteration(&iterations, &today());
                 self.team = Some(team);
@@ -520,8 +611,47 @@ impl State {
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, context: &Context) {
+        self.draw_board(frame, area, context);
+        if let Some(selected) = self.team_picker {
+            self.draw_team_picker(frame, area, selected);
+        }
+    }
+
+    fn draw_team_picker(&self, frame: &mut Frame, area: Rect, selected: usize) {
+        let height = (self.teams.len() as u16 + 2).clamp(3, area.height);
+        let popup_area = popup(area, 50, height);
+        frame.render_widget(Clear, popup_area);
+        let block = popup_block(" choose your team (Enter) ");
+        if self.teams.is_empty() {
+            frame.render_widget(
+                Paragraph::new("loading teams…").dim().block(block),
+                popup_area,
+            );
+            return;
+        }
+        let rows = self.teams.iter().map(|team| {
+            let marker = if team.mine { "member" } else { "" };
+            Line::from(vec![
+                Span::raw(format!("{:<38}", team.name)),
+                Span::styled(marker, Style::new().fg(MUTED)),
+            ])
+        });
+        let list = List::new(rows)
+            .block(block)
+            .highlight_style(SELECTED)
+            .highlight_symbol("▶ ");
+        let mut state = ListState::default().with_selected(Some(selected));
+        frame.render_stateful_widget(list, popup_area, &mut state);
+    }
+
+    fn draw_board(&self, frame: &mut Frame, area: Rect, context: &Context) {
         let [header, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        if context.team.is_none() {
+            let text = "No team selected. Press t to choose one.";
+            frame.render_widget(Paragraph::new(text).dim(), body);
+            return;
+        }
         frame.render_widget(self.title(context), header);
         if self.columns.is_empty() {
             let text = if self.loading || self.iterations.is_empty() {
@@ -600,6 +730,9 @@ impl State {
     }
 
     pub fn hint(&self) -> Option<String> {
+        if self.team_picker.is_some() {
+            return Some("j/k choose team, Enter select, Esc cancel".into());
+        }
         self.nav.hint()
     }
 
@@ -615,7 +748,8 @@ impl State {
             ("m", "only my cards"),
             ("p", "hide parents (show their tasks)"),
             ("/", "filter cards by id or title"),
-            (":team <name>", "switch team (default: your first)"),
+            ("t", "choose team (remembered per project)"),
+            (":team [name]", "choose team, or switch to any team by name"),
         ]
     }
 }
@@ -675,7 +809,7 @@ mod tests {
         Context {
             org: "acme".into(),
             project: Some("P".into()),
-            team: None,
+            team: Some("Platform Team".into()),
             me: Some(Me {
                 id: "1".into(),
                 name: "Jane Doe".into(),
@@ -745,10 +879,79 @@ mod tests {
             effects,
             [fetch(Request::Iterations {
                 scope: scope(),
-                team: None
+                team: "Platform Team".into()
             })]
         );
         assert!(state.on_activate(&context()).is_empty());
+    }
+
+    fn without_team() -> Context {
+        Context {
+            team: None,
+            ..context()
+        }
+    }
+
+    fn choices() -> Vec<TeamChoice> {
+        team_choices(
+            vec!["Platform Team".into(), "INFRA".into()],
+            vec!["Alpha".into(), "INFRA".into(), "Platform Team".into()],
+        )
+    }
+
+    #[test]
+    fn team_choices_put_mine_first_without_duplicates() {
+        let choices = choices();
+        let names: Vec<(&str, bool)> = choices
+            .iter()
+            .map(|team| (team.name.as_str(), team.mine))
+            .collect();
+        assert_eq!(
+            names,
+            [("Platform Team", true), ("INFRA", true), ("Alpha", false)]
+        );
+    }
+
+    #[test]
+    fn without_a_team_the_board_asks_instead_of_guessing() {
+        let mut state = State::default();
+        let effects = state.on_activate(&without_team());
+        assert_eq!(effects, [fetch(Request::Teams { scope: scope() })]);
+        assert_eq!(state.team_picker, Some(0));
+        assert!(state.on_activate(&without_team()).is_empty());
+
+        state.on_response(Response::Teams(Ok(choices())), &without_team());
+        let effects: Vec<Effect> = [KeyCode::Char('j'), KeyCode::Enter]
+            .into_iter()
+            .flat_map(|code| state.on_key(KeyEvent::from(code), &without_team()).unwrap())
+            .collect();
+        assert_eq!(effects, [Effect::SetTeam("INFRA".into())]);
+        assert_eq!(state.team_picker, None);
+    }
+
+    #[test]
+    fn t_reopens_the_picker_on_the_current_team_without_refetching() {
+        let mut state = State {
+            teams: choices(),
+            ..State::default()
+        };
+        let effects = state.on_key(KeyEvent::from(KeyCode::Char('t')), &context());
+        assert_eq!(effects, Some(Vec::new()));
+        assert_eq!(state.team_picker, Some(0));
+        let effects = state.on_key(KeyEvent::from(KeyCode::Esc), &context());
+        assert_eq!(effects, Some(Vec::new()));
+        assert_eq!(state.team_picker, None);
+    }
+
+    #[test]
+    fn iterations_of_a_previous_team_are_ignored() {
+        let mut state = State::default();
+        let effects = state.on_response(
+            Response::Iterations(Ok(("Old Team".into(), iterations()))),
+            &context(),
+        );
+        assert!(effects.is_empty());
+        assert!(state.iterations.is_empty());
     }
 
     #[test]

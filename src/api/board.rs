@@ -140,6 +140,13 @@ impl Client {
         Ok(list.value)
     }
 
+    /// All teams of the project, for picking one you are not a member of.
+    pub fn teams(&self, scope: &Scope) -> Result<Vec<Team>> {
+        let path = format!("projects/{}/teams?$top=1000", encode(&scope.project));
+        let list: ListResponse<Team> = self.get(&org_api(&scope.org, &path))?;
+        Ok(list.value)
+    }
+
     /// The team's iterations, oldest first.
     pub fn iterations(&self, scope: &Scope, team: &str) -> Result<Vec<Iteration>> {
         let list: ListResponse<Iteration> =
