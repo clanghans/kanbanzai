@@ -40,25 +40,38 @@ impl State {
             frame.render_widget(Paragraph::new(text).dim().block(block), area);
             return;
         }
+        // The title matters most: narrow terminals drop the type, then the assignee.
+        let show_type = area.width >= 100;
+        let show_assignee = area.width >= 75;
         let rows = visible.iter().map(|index| {
             let item = &self.items[*index];
-            Row::new([
-                Cell::from(item.id.to_string()).fg(ACCENT),
-                Cell::from(item.kind()),
-                Cell::from(item.state()),
-                Cell::from(short_name(item.assigned_to())).fg(MUTED),
-                Cell::from(item.title()),
-            ])
+            let mut cells = vec![Cell::from(item.id.to_string()).fg(ACCENT)];
+            if show_type {
+                cells.push(Cell::from(item.kind()));
+            }
+            cells.push(Cell::from(item.state()));
+            if show_assignee {
+                cells.push(Cell::from(short_name(item.assigned_to())).fg(MUTED));
+            }
+            cells.push(Cell::from(item.title()));
+            Row::new(cells)
         });
-        let widths = [
-            Constraint::Length(7),
-            Constraint::Length(12),
-            Constraint::Length(12),
-            Constraint::Length(20),
-            Constraint::Fill(1),
-        ];
+        let mut widths = vec![Constraint::Length(7)];
+        let mut header = vec!["ID"];
+        if show_type {
+            widths.push(Constraint::Length(12));
+            header.push("Type");
+        }
+        widths.push(Constraint::Length(12));
+        header.push("State");
+        if show_assignee {
+            widths.push(Constraint::Length(20));
+            header.push("Assigned to");
+        }
+        widths.push(Constraint::Fill(1));
+        header.push("Title");
         let table = Table::new(rows, widths)
-            .header(Row::new(["ID", "Type", "State", "Assigned to", "Title"]).bold())
+            .header(Row::new(header).bold())
             .block(block)
             .row_highlight_style(SELECTED);
         let mut state = TableState::default().with_selected(Some(self.nav.selected));

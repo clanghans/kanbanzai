@@ -24,6 +24,15 @@ impl Tab {
         }
     }
 
+    /// For narrow terminals.
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Tab::WorkItems => "Items",
+            Tab::Board => "Board",
+            Tab::PullRequests => "PRs",
+        }
+    }
+
     fn index(self) -> usize {
         Self::ALL.iter().position(|tab| *tab == self).unwrap()
     }
@@ -61,6 +70,8 @@ pub struct Context {
     pub repos: Vec<PathBuf>,
     /// Repo chosen last per area path, preselected in the repo picker.
     pub remembered_repos: Choices,
+    /// Work item states in list order (`KZ_STATE_ORDER`). Empty means the default.
+    pub state_order: Vec<String>,
 }
 
 impl Context {

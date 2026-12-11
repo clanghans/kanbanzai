@@ -20,6 +20,7 @@ export AZURE_DEVOPS_EXT_PAT=...                 # PAT: Work Items (read/write), 
 export AZURE_DEVOPS_ORGS="my-org other-org"     # first one is the default
 export ADO_PROJECT=MyProject                    # optional, otherwise the last project or a picker
 export ADO_TEAM="My Team"                       # optional, board picks your first team
+export KZ_STATE_ORDER="Active,New,Resolved"     # optional, state order of the work item list
 kz
 ```
 
@@ -44,6 +45,10 @@ kz
 The board never guesses your team. The first time you open it, it asks, then remembers the choice per org and project in `$XDG_CONFIG_HOME/kanbanzai/teams.tsv`. `ADO_TEAM` overrides it.
 
 Every write (state change, vote, comment) asks for `y` confirmation first. Long text opens in `$VISUAL`/`$EDITOR`.
+
+## Work item order
+
+The preset lists are sorted by state, and by last change within a state. The default order puts work in progress first: Active, In Progress, Doing, Committed, Analyzing, Approved, New, To Do, Proposed, Resolved, Done. States that are not listed come last. Set `KZ_STATE_ORDER` to a comma separated list to change it. `:wiql` queries keep their own order.
 
 ## Agent sessions
 

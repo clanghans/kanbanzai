@@ -82,6 +82,12 @@ fn run(
         .map(|root| workspace::main_checkouts(&root))
         .unwrap_or_default();
     app.context.remembered_repos = settings::Choices::load(settings::REPOS);
+    app.context.state_order = std::env::var("KZ_STATE_ORDER")
+        .unwrap_or_default()
+        .split(',')
+        .map(|state| state.trim().to_string())
+        .filter(|state| !state.is_empty())
+        .collect();
     let mut queue = VecDeque::from(effects);
 
     loop {

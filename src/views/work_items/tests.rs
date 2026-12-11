@@ -55,8 +55,8 @@ fn loaded() -> State {
         Response::Query {
             wiql,
             result: Ok(vec![
-                item(1, "Task", "New", "First"),
-                item(2, "Bug", "Active", "Second"),
+                item(1, "Task", "Active", "First"),
+                item(2, "Bug", "New", "Second"),
             ]),
         },
         &context(),
@@ -277,7 +277,7 @@ fn state_change_picks_from_fetched_states_behind_confirm() {
     state.on_response(
         Response::States {
             id: 2,
-            result: Ok(vec!["New".into(), "Active".into(), "Closed".into()]),
+            result: Ok(vec!["Active".into(), "New".into(), "Closed".into()]),
         },
         &context(),
     );
@@ -648,7 +648,7 @@ fn second_states_response_does_not_reopen_the_picker() {
     press(&mut state, "s");
     let states = || Response::States {
         id: 1,
-        result: Ok(vec!["New".into(), "Active".into(), "Closed".into()]),
+        result: Ok(vec!["Active".into(), "New".into(), "Closed".into()]),
     };
     state.on_response(states(), &context());
     press(&mut state, "j");
@@ -938,4 +938,31 @@ fn agent_without_worktree_runs_in_place() {
         .on_key(KeyEvent::from(KeyCode::Enter), &context)
         .unwrap();
     assert_eq!(launched(&effects).worktree, None);
+}
+
+#[test]
+fn presets_sort_by_state_and_keep_change_order_within_a_state() {
+    let mut state = State::default();
+    state.on_activate(&context());
+    let wiql = state.wiql();
+    let items = vec![
+        item(1, "Task", "Resolved", "a"),
+        item(2, "Task", "New", "b"),
+        item(3, "Task", "Active", "c"),
+        item(4, "Task", "Custom", "d"),
+        item(5, "Task", "active", "e"),
+    ];
+    let response = || Response::Query {
+        wiql: wiql.clone(),
+        result: Ok(items.clone()),
+    };
+    state.on_response(response(), &context());
+    let ids: Vec<u32> = state.items.iter().map(|item| item.id).collect();
+    assert_eq!(ids, [3, 5, 2, 1, 4]);
+
+    let mut configured = context();
+    configured.state_order = vec!["New".into(), "Resolved".into()];
+    state.on_response(response(), &configured);
+    let ids: Vec<u32> = state.items.iter().map(|item| item.id).collect();
+    assert_eq!(ids, [2, 1, 3, 4, 5]);
 }

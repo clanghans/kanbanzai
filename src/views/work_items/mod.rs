@@ -24,12 +24,43 @@ pub const PRESETS: &[(&str, &str)] = &[
 ];
 
 const NEW_ITEM_TYPES: &[&str] = &["User Story", "Task", "Bug"];
+
+/// Preset lists show work in progress first, then planned, then finished work.
+/// States not listed (custom process states) come after the listed ones.
+pub const DEFAULT_STATE_ORDER: &[&str] = &[
+    "Active",
+    "In Progress",
+    "Doing",
+    "Committed",
+    "Analyzing",
+    "Approved",
+    "New",
+    "To Do",
+    "Proposed",
+    "Resolved",
+    "Done",
+];
 const HALF_PAGE: u16 = 10;
 
 mod draw;
 #[cfg(test)]
 mod tests;
 pub mod ticket;
+
+/// Stable sort by the position of the state in `order` (case-insensitive), so items
+/// within a state keep the query order (most recently changed first).
+fn sort_by_state(items: &mut [WorkItem], order: &[String]) {
+    let order: Vec<&str> = match order.is_empty() {
+        true => DEFAULT_STATE_ORDER.to_vec(),
+        false => order.iter().map(String::as_str).collect(),
+    };
+    items.sort_by_key(|item| {
+        order
+            .iter()
+            .position(|state| state.eq_ignore_ascii_case(item.state()))
+            .unwrap_or(usize::MAX)
+    });
+}
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -592,8 +623,12 @@ impl State {
                 }
                 self.loading = false;
                 match result {
-                    Ok(items) => {
+                    Ok(mut items) => {
                         let selected = self.selected_item().map(|item| item.id);
+                        // A `:wiql` query keeps its own order.
+                        if self.custom.is_none() {
+                            sort_by_state(&mut items, &context.state_order);
+                        }
                         self.items = items;
                         let visible = self.visible();
                         if let Some(position) = selected.and_then(|id| {
