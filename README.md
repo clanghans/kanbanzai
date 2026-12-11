@@ -19,10 +19,12 @@ cargo install --path .
 export AZURE_DEVOPS_EXT_PAT=...                 # PAT: Work Items (read/write), Code (read/write), Project and Team (read)
 export AZURE_DEVOPS_ORGS="my-org other-org"     # first one is the default
 export ADO_PROJECT=MyProject                    # optional, otherwise the last project or a picker
-export ADO_TEAM="My Team"                       # optional, board picks your first team
+export ADO_TEAM="My Team"                       # optional, otherwise the board asks once and remembers
 export KZ_STATE_ORDER="Active,New,Resolved"     # optional, state order of the work item list
 kz
 ```
+
+For Azure DevOps Server, set `KZ_ADO_URL` to the server URL, e.g. `https://ado.example.com/tfs` (default `https://dev.azure.com`), and put the collection name in `AZURE_DEVOPS_ORGS`. This is untested against a real server.
 
 ## Keys
 
@@ -38,7 +40,8 @@ kz
 | `o`, `y` | open in browser, copy URL |
 | `:org`, `:project` | switch organization, project (remembered per org) |
 | `Tab`, `Shift-Tab` after `:` | complete commands, orgs, projects, teams |
-| `s`, `a`, `c`, `e` | change state, assign to me, comment, edit (work items) |
+| `p`, `:wiql <query>`, `:id <number>` | next preset query, own WIQL query, open a work item |
+| `s`, `a`, `c`, `e`, `n` | change state, assign to me, comment, edit, new work item |
 | `C` (Shift-c) | start a coding agent on the work item, see [Agent sessions](#agent-sessions) |
 | `]`, `[` (detail) | next, previous comment |
 | `t` (board), `:team [name]` | choose the board team |
@@ -88,7 +91,7 @@ Every read is cached in `$XDG_CACHE_HOME/kanbanzai/cache.sqlite` (default `~/.ca
 
 Writes need a connection. Offline they fail with `offline: writes disabled`. A state change, assignment, edit or board move is rejected if the item changed since it was loaded. The view then reloads the item so you can retry.
 
-`kz sync` fills the cache for the default org and `ADO_PROJECT`: both work item presets, detail and comments of your assigned items, the current sprint board of each of your teams (or only `ADO_TEAM`), and your pull requests with threads. It prints a summary and exits non-zero if a request failed.
+`kz sync` fills the cache for the default org and project (`ADO_PROJECT`, otherwise the project chosen last in kz): both work item presets, detail and comments of your assigned items, the current sprint board of each of your teams (or only `ADO_TEAM`), and your pull requests with threads. It prints a summary and exits non-zero if a request failed.
 
 To sync every 15 minutes with a systemd user timer, put the variables from Setup into `~/.config/kanbanzai/env` (plain `NAME=value` lines, no `export`) and add:
 
@@ -130,6 +133,8 @@ journalctl --user -u kz-sync.service    # last summaries
 ```bash
 claude mcp add kanbanzai -s user -e ADO_PROJECT=MyProject -- kz mcp
 ```
+
+Without `ADO_PROJECT` the server uses the project chosen last in kz. Tools also take a `project` argument.
 
 Read tools (`search_work_items`, `run_wiql`, `get_work_item`, `sprint_board`, `list_pull_requests`, `get_pull_request`, `whoami`, `cache_status`) answer live and fall back to the cache offline. Every result says `source: live` or `source: cache` with its age.
 
