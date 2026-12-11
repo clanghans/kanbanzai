@@ -24,7 +24,7 @@ pub fn run(
         .first()
         .context("no organization: set AZURE_DEVOPS_ORGS")?;
     let Some(project) = project else {
-        bail!("kz sync needs ADO_PROJECT, the project to prefetch");
+        bail!("kz sync needs a project: set ADO_PROJECT or pick one in kz");
     };
     let scope = Scope {
         org: org.clone(),

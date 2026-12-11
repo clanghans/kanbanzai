@@ -102,7 +102,7 @@ impl Server {
         let project = arguments
             .text("project")?
             .or(self.project.as_deref())
-            .context("no project: pass `project` or set ADO_PROJECT")?;
+            .context("no project: pass `project`, set ADO_PROJECT or pick one in kz")?;
         Ok(Scope {
             org: org.to_string(),
             project: project.to_string(),
@@ -998,8 +998,7 @@ fn tool(
     let mut properties = properties;
     if name != "cache_status" {
         properties["org"] = json!({"type": "string", "description": "Azure DevOps organization, defaults to the first of AZURE_DEVOPS_ORGS"});
-        properties["project"] =
-            json!({"type": "string", "description": "Project name, defaults to ADO_PROJECT"});
+        properties["project"] = json!({"type": "string", "description": "Project name, defaults to ADO_PROJECT or the project chosen last in kz"});
     }
     json!({
         "name": name,

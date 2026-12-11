@@ -28,7 +28,7 @@ pub fn run(client: &Client, orgs: &[String], project: Option<String>) -> Result<
         server
             .project
             .as_deref()
-            .unwrap_or("(none, set ADO_PROJECT)")
+            .unwrap_or("(none, set ADO_PROJECT or pick one in kz)")
     );
     let mut stdout = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {

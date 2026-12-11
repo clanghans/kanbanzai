@@ -50,10 +50,19 @@ fn main() -> Result<()> {
             .filter(|value: &String| !value.is_empty())
     };
 
+    // `kz sync` and `kz mcp` fall back to the project chosen last in the TUI.
+    let project = || {
+        env("ADO_PROJECT").or_else(|| {
+            let org = orgs.first()?;
+            settings::Choices::load(settings::PROJECTS)
+                .get(org)
+                .map(String::from)
+        })
+    };
     match command.as_deref() {
         None => {}
-        Some("sync") => return sync::run(&client, &orgs, env("ADO_PROJECT"), env("ADO_TEAM")),
-        Some("mcp") => return mcp::run(&client, &orgs, env("ADO_PROJECT")),
+        Some("sync") => return sync::run(&client, &orgs, project(), env("ADO_TEAM")),
+        Some("mcp") => return mcp::run(&client, &orgs, project()),
         Some(other) => bail!("unknown command {other:?}\n{USAGE}"),
     }
 
