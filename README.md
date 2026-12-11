@@ -2,6 +2,16 @@
 
 Keyboard-first terminal UI for Azure DevOps: work items, sprint board, pull requests. Binary: `kz`.
 
+![Work item detail](docs/screenshots/detail.png)
+
+| | |
+|---|---|
+| ![Sprint board](docs/screenshots/board.png) **Sprint board** of the current sprint, cards move with `H`/`L`. | ![Pull requests](docs/screenshots/pulls.png) **Pull requests** to review and your own, with your vote and the approval count. |
+| ![Pull request detail](docs/screenshots/pull-detail.png) **Pull request detail** with reviewers, files and comment threads. | ![Comments](docs/screenshots/comments.png) **Comments** as cards, `]`/`[` jump between them. |
+| ![Agent session](docs/screenshots/agent.png) **`C` starts a coding agent** on the ticket, in its own worktree. | ![Command completion](docs/screenshots/command.png) **`:` commands** with Tab completion for projects, orgs and teams. |
+
+Screenshots use made-up demo data.
+
 ## Setup
 
 ```bash
