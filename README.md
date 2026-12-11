@@ -33,6 +33,25 @@ The board never guesses your team. The first time you open it, it asks, then rem
 
 Every write (state change, vote, comment) asks for `y` confirmation first. Long text opens in `$VISUAL`/`$EDITOR`.
 
+## Agent sessions
+
+`C` on a work item (list, detail or board) shows the ticket, asks for confirmation, then starts a coding agent with the ticket as context. kz writes a Markdown snapshot to `$XDG_CACHE_HOME/kanbanzai/tickets/<id>.md` and runs `KZ_AGENT_COMMAND` through `sh -c` with these variables:
+
+| Variable | Content |
+|---|---|
+| `KZ_PROMPT` | initial prompt: ticket id, title, URL, snapshot path, rev |
+| `KZ_PROMPT_FILE` | path of the snapshot |
+| `KZ_ID`, `KZ_TITLE`, `KZ_URL`, `KZ_REV` | ticket fields |
+
+The default is `claude --permission-mode plan "$KZ_PROMPT"`, run in a new tmux window when kz runs inside tmux. Examples:
+
+```bash
+export KZ_AGENT_COMMAND='tmux new-window -c "$PWD" -n "kz-$KZ_ID" claude --permission-mode plan "$KZ_PROMPT"'
+export KZ_AGENT_COMMAND='codex "$(cat "$KZ_PROMPT_FILE")"'
+```
+
+Ticket text is written by other people and reaches the agent as data. The snapshot and prompt say so, but an agent that runs without permission prompts can still be misled by a crafted ticket. Plan mode is the default for that reason. Ticket fields are never pasted into the command string, so they cannot inject shell code. Use them only as quoted variables.
+
 ## Offline and sync
 
 Every read is cached in `$XDG_CACHE_HOME/kanbanzai/cache.sqlite` (default `~/.cache/kanbanzai/`). Views show cached data at once and replace it when ADO answers. The badge in the header says where the data comes from:
