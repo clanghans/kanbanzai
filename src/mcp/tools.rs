@@ -234,13 +234,44 @@ impl Server {
         Ok(stamp(result, source))
     }
 
+    /// `ADO_TEAM`, else the team the user picked in the TUI board. Never guessed from
+    /// membership, which says nothing about the team someone works in.
+    fn default_team(&self, scope: &Scope) -> Result<String> {
+        if let Some(team) = std::env::var("ADO_TEAM")
+            .ok()
+            .filter(|team| !team.is_empty())
+        {
+            return Ok(team);
+        }
+        if let Some(team) = crate::settings::Teams::load().get(&scope.org, &scope.project) {
+            return Ok(team);
+        }
+        let mine: Vec<String> = self
+            .read(|client| client.my_teams(scope))
+            .map(|(teams, _)| teams.into_iter().map(|team| team.name).collect())
+            .unwrap_or_default();
+        bail!(
+            "no team chosen for {}: pass `team` (ask the user). Their teams: {}",
+            scope.project,
+            if mine.is_empty() {
+                "unknown".to_string()
+            } else {
+                mine.join(", ")
+            }
+        )
+    }
+
     fn sprint_board(&self, arguments: Arguments) -> Result<Value> {
         let scope = self.scope(arguments)?;
         let team = arguments.text("team")?;
         let wanted = arguments.text("iteration")?;
+        let team = match team {
+            Some(team) => team.to_string(),
+            None => self.default_team(&scope)?,
+        };
         let ((team, iteration, items), source) = self.read(|client| {
-            let (team, iterations) =
-                crate::views::board::load_iterations(client, &scope, team.map(String::from))?;
+            let iterations = client.iterations(&scope, &team)?;
+            let team = team.clone();
             let iteration = pick_iteration(&iterations, wanted)?.clone();
             let planned = client.iteration_items(&scope, &team, &iteration.id)?;
             let items = match planned.ids.is_empty() {
@@ -1025,7 +1056,7 @@ fn definitions() -> Vec<Value> {
         tool("sprint_board", Effect::Read,
             format!("Work items of a team's iteration grouped by state. {READ_NOTE}"),
             json!({
-                "team": {"type": "string", "description": "Default: first of my teams"},
+                "team": {"type": "string", "description": "Default: ADO_TEAM, else the team chosen in the kz board. Without either, the error lists my teams: ask the user which one"},
                 "iteration": {"type": "string", "description": "Iteration name or path, default: current"},
             }), &[]),
         tool("list_pull_requests", Effect::Read,

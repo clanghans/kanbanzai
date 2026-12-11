@@ -250,6 +250,7 @@ mod tests {
             vec!["bosch-denso-common".into()],
             Some("VRTE-Adaptive".into()),
             None,
+            Default::default(),
         );
         app.online = false;
         app.cached_at = Some(crate::cache::now() - 840);

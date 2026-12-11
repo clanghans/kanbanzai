@@ -110,7 +110,7 @@ fn initial_requests(scope: &Scope, teams: &[String]) -> Vec<Request> {
     requests.extend(teams.iter().map(|team| {
         Request::Board(board::Request::Iterations {
             scope: scope.clone(),
-            team: Some(team.clone()),
+            team: team.clone(),
         })
     }));
     requests
@@ -260,7 +260,7 @@ mod tests {
         assert!(
             requests.contains(&Request::Board(board::Request::Iterations {
                 scope: scope(),
-                team: Some("INFRA".into()),
+                team: "INFRA".into(),
             }))
         );
     }
