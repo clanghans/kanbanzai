@@ -56,6 +56,8 @@ struct Detail {
     edit_when_loaded: bool,
     /// `C` was pressed before the item had loaded.
     agent_when_loaded: bool,
+    /// Text area size `(width, height)` of the last draw, for scroll limits.
+    viewport: std::cell::Cell<(u16, u16)>,
 }
 
 #[derive(Debug)]
@@ -383,9 +385,16 @@ impl State {
 
     fn on_detail_key(&mut self, key: KeyEvent, context: &Context) -> Option<Vec<Effect>> {
         let detail = self.detail.as_mut()?;
-        let last_line = detail_lines(detail).len().saturating_sub(1) as u16;
+        let (width, height) = match detail.viewport.get() {
+            (0, _) | (_, 0) => (100, 1),
+            size => size,
+        };
+        let rendered = detail_lines(detail, width, None, 0);
+        let last_line = rendered.lines.len().saturating_sub(height.into()) as u16;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let scroll = &mut detail.scroll;
+        *scroll = (*scroll).min(last_line);
+        let mut comment_rows = rendered.comments.iter().map(|row| *row as u16);
         match key.code {
             KeyCode::Char('d') if control => *scroll = (*scroll + HALF_PAGE).min(last_line),
             KeyCode::Char('u') if control => *scroll = scroll.saturating_sub(HALF_PAGE),
@@ -393,6 +402,16 @@ impl State {
             KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
             KeyCode::Char('g') | KeyCode::Home => *scroll = 0,
             KeyCode::Char('G') | KeyCode::End => *scroll = last_line,
+            KeyCode::Char(']') => {
+                if let Some(row) = comment_rows.clone().find(|row| row > scroll) {
+                    *scroll = row.min(last_line);
+                }
+            }
+            KeyCode::Char('[') => {
+                if let Some(row) = comment_rows.rfind(|row| row < scroll) {
+                    *scroll = row;
+                }
+            }
             KeyCode::Char('q') | KeyCode::Esc => self.detail = None,
             KeyCode::Char('r') => {
                 let id = detail.id;
@@ -764,6 +783,7 @@ impl State {
                     scroll: 0,
                     edit_when_loaded: false,
                     agent_when_loaded: false,
+                    viewport: Default::default(),
                 })
             }
         }
@@ -794,6 +814,7 @@ impl State {
             ("a", "assign to me"),
             ("c", "comment"),
             ("e", "edit title and description"),
+            ("] [", "next / previous comment in the detail"),
             ("n", "new work item"),
             ("C", "start agent session ($KZ_AGENT_COMMAND)"),
         ]

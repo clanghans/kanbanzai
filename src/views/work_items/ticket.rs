@@ -9,6 +9,7 @@ const PARENT: &str = "System.LinkTypes.Hierarchy-Reverse";
 const CHILD: &str = "System.LinkTypes.Hierarchy-Forward";
 /// Older comments rarely matter for the task and only cost context.
 const MAX_COMMENTS: usize = 10;
+const TEXT_WIDTH: usize = 100;
 
 pub(super) fn launch(
     detail: &WorkItemDetail,
@@ -45,7 +46,7 @@ pub(super) fn ticket_markdown(detail: &WorkItemDetail, comments: &[Comment], url
         }
     };
     let field = |name: &str| {
-        let text = render(item.text(name), detail.is_markdown(name));
+        let text = render(item.text(name), detail.is_markdown(name), TEXT_WIDTH);
         let text = text.trim();
         if text.is_empty() {
             "(empty)".to_string()
@@ -95,7 +96,7 @@ pub(super) fn ticket_markdown(detail: &WorkItemDetail, comments: &[Comment], url
             let text = if comment.format.eq_ignore_ascii_case("markdown") {
                 unescape(&comment.text)
             } else {
-                render(&comment.text, false)
+                render(&comment.text, false, TEXT_WIDTH)
             };
             out.push_str(&format!(
                 "\n### {}, {}\n\n{}\n",

@@ -132,6 +132,8 @@ pub struct Comment {
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
     pub display_name: String,
+    #[serde(default)]
+    pub id: String,
 }
 
 #[derive(Deserialize)]

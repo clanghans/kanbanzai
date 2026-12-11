@@ -684,40 +684,121 @@ fn splits_editor_buffer() {
 
 #[test]
 fn renders_html_and_keeps_markdown() {
-    assert_eq!(render("**bold**", true), "**bold**");
-    assert_eq!(render("<div>a&amp;b</div>", false).trim(), "a&b");
+    assert_eq!(render("**bold**", true, 80), "**bold**");
+    assert_eq!(render("<div>a&amp;b</div>", false, 80).trim(), "a&b");
     assert_eq!(short_date("2026-07-14T08:24:27.057Z"), "2026-07-14 08:24");
     assert_eq!(short_name("Doe Jane (ACME-XY)"), "Doe Jane");
     assert_eq!(short_name("Doe Jane"), "Doe Jane");
     assert_eq!(unescape("&quot;a&quot; &amp;lt; b"), "\"a\" &lt; b");
 }
 
-#[test]
-fn detail_lines_show_fields_relations_and_comments() {
-    let comment: Comment = serde_json::from_value(json!({"text": "<b>hi</b>",
-        "format": "html", "createdBy": {"displayName": "Doe Jane"},
+fn rows(rendered: &super::draw::Rendered) -> Vec<String> {
+    rendered.lines.iter().map(|line| line.to_string()).collect()
+}
+
+fn comment(id: &str, text: &str, format: &str) -> Comment {
+    serde_json::from_value(json!({"text": text, "format": format,
+        "createdBy": {"displayName": "Doe Jane (ACME-XY)", "id": id},
         "createdDate": "2026-07-14T08:24:27.057Z"}))
-    .unwrap();
-    let detail = Detail {
+    .unwrap()
+}
+
+fn open_detail(description: &str, comments: Vec<Comment>) -> Detail {
+    Detail {
         id: 1,
-        loaded: Some((detail(1, "desc", "markdown"), vec![comment])),
+        loaded: Some((detail(1, description, "markdown"), comments)),
         scroll: 0,
         edit_when_loaded: false,
         agent_when_loaded: false,
-    };
-    let text: Vec<String> = detail_lines(&detail)
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
+        viewport: Default::default(),
+    }
+}
+
+#[test]
+fn detail_lines_show_header_sections_and_comment_cards() {
+    let detail = open_detail(
+        "### Goal\n* first **point**",
+        vec![
+            comment("me-1", "<b>hi</b>", "html"),
+            comment("x", "yo", "markdown"),
+        ],
+    );
+    let now = crate::ui::epoch_seconds("2026-07-14T10:24:27Z").unwrap();
+    let rendered = detail_lines(&detail, 40, Some("me-1"), now);
+    let text = rows(&rendered);
     assert_eq!(text[0], "Fix it");
-    assert!(text.iter().any(|line| line.ends_with("Parent  #9")));
-    assert!(text.contains(&"desc".to_string()));
-    assert!(text.contains(&"Comments (1)".to_string()));
+    assert_eq!(text[1], "Active");
+    assert!(text[2].contains("↑ parent #9"));
+    assert!(text.contains(&format!("── Description {}", "─".repeat(25))));
+    assert!(text.contains(&"Goal".to_string()));
+    assert!(text.contains(&"• first point".to_string()));
     assert!(
         text.iter()
-            .any(|line| line.starts_with("Doe Jane  2026-07-14 08:24"))
+            .any(|line| line.starts_with("── Comments · 2 comments"))
     );
-    assert!(text.iter().any(|line| line.contains("hi")));
+    let first = &text[rendered.comments[0]];
+    assert!(first.starts_with("▎ Doe Jane (you)"), "{first}");
+    assert!(first.ends_with("2h ago"));
+    assert_eq!(first.chars().count(), 40);
+    assert_eq!(text[rendered.comments[0] + 1], "▎ hi");
+    assert!(text[rendered.comments[1]].starts_with("▎ Doe Jane  "));
+}
+
+#[test]
+fn long_text_wraps_with_prefix_and_hanging_indent() {
+    let detail = open_detail(
+        "* alpha beta gamma delta epsilon zeta\nhttps://example.com/a/very/long/url/that/never/ends",
+        Vec::new(),
+    );
+    let text = rows(&detail_lines(&detail, 20, None, 0));
+    let start = text.iter().position(|line| line.starts_with("• ")).unwrap();
+    assert_eq!(text[start], "• alpha beta gamma ");
+    assert_eq!(text[start + 1], "  delta epsilon zeta");
+    assert_eq!(text[start + 2], "https://example.com/");
+    assert_eq!(text[start + 3], "a/very/long/url/that");
+    let long: Vec<_> = text
+        .iter()
+        .filter(|line| line.trim_end().chars().count() > 20)
+        .collect();
+    assert!(long.is_empty(), "{long:?}");
+}
+
+#[test]
+fn bracket_keys_jump_between_comments_and_scroll_is_clamped() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    let comments = (0..3)
+        .map(|i| comment("x", &format!("c{i}"), "markdown"))
+        .collect();
+    state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Ok((detail(1, "d", "markdown"), comments)),
+        },
+        &context(),
+    );
+    state.detail.as_ref().unwrap().viewport.set((40, 5));
+    let rendered = detail_lines(state.detail.as_ref().unwrap(), 40, None, 0);
+    let last = (rendered.lines.len() - 5) as u16;
+    press(&mut state, "]");
+    assert_eq!(
+        state.detail.as_ref().unwrap().scroll,
+        rendered.comments[0] as u16
+    );
+    press(&mut state, "]");
+    assert_eq!(
+        state.detail.as_ref().unwrap().scroll,
+        rendered.comments[1] as u16
+    );
+    press(&mut state, "[");
+    assert_eq!(
+        state.detail.as_ref().unwrap().scroll,
+        rendered.comments[0] as u16
+    );
+    press(&mut state, "G");
+    assert_eq!(state.detail.as_ref().unwrap().scroll, last);
+    press(&mut state, "j");
+    assert_eq!(state.detail.as_ref().unwrap().scroll, last);
 }
 
 fn detail_response(id: u32) -> Response {

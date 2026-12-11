@@ -12,7 +12,7 @@ use crate::api::pull_requests::{Detail, PullRequest};
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, EditPurpose, Effect};
 use crate::nav::ListNav;
-use crate::ui::{ACCENT, MUTED, SELECTED, panel, popup, popup_block};
+use crate::ui::{ACCENT, MUTED, SELECTED, age, panel, popup, popup_block};
 
 const HALF_PAGE: u16 = 10;
 
@@ -208,35 +208,6 @@ fn vote_summary(pull_request: &PullRequest) -> String {
 
 fn branch(reference: &str) -> &str {
     reference.strip_prefix("refs/heads/").unwrap_or(reference)
-}
-
-/// Seconds since the epoch for an ADO timestamp like `2026-12-08T14:42:52.03Z`.
-fn epoch_seconds(timestamp: &str) -> Option<i64> {
-    let number = |range: std::ops::Range<usize>| timestamp.get(range)?.parse::<i64>().ok();
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    // Days from civil date, Howard Hinnant's algorithm.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146097 + day_of_era - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second)
-}
-
-fn age(timestamp: &str, now: i64) -> String {
-    let Some(created) = epoch_seconds(timestamp) else {
-        return String::new();
-    };
-    let seconds = (now - created).max(0);
-    match seconds {
-        0..3600 => format!("{}m", seconds / 60),
-        3600..86400 => format!("{}h", seconds / 3600),
-        86400..2_592_000 => format!("{}d", seconds / 86400),
-        2_592_000..31_536_000 => format!("{}mo", seconds / 2_592_000),
-        _ => format!("{}y", seconds / 31_536_000),
-    }
 }
 
 fn now() -> i64 {
@@ -1106,15 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn formats_branch_and_age() {
+    fn formats_branch() {
         assert_eq!(branch("refs/heads/feature/x"), "feature/x");
-        assert_eq!(epoch_seconds("1970-01-02T00:00:01.5Z"), Some(86401));
-        assert_eq!(epoch_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
-        let now = epoch_seconds("2026-12-11T14:42:52Z").unwrap();
-        assert_eq!(age("2026-12-08T14:42:52.0398148Z", now), "3d");
-        assert_eq!(age("2026-12-11T12:00:00Z", now), "2h");
-        assert_eq!(age("2022-10-26T14:42:52Z", now), "4y");
-        assert_eq!(age("garbage", now), "");
     }
 
     #[test]
