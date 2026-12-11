@@ -11,7 +11,24 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-pub const BASE: &str = "https://dev.azure.com";
+/// `https://dev.azure.com`, or `KZ_ADO_URL` for Azure DevOps Server or a local fake.
+pub const BASE: Base = Base;
+
+pub struct Base;
+
+impl std::fmt::Display for Base {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let url = URL.get_or_init(|| {
+            std::env::var("KZ_ADO_URL")
+                .ok()
+                .filter(|url| !url.is_empty())
+                .map(|url| url.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| "https://dev.azure.com".to_string())
+        });
+        formatter.write_str(url)
+    }
+}
 pub const API_VERSION: &str = "7.1";
 
 use crate::cache::{self, Cache};
