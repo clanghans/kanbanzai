@@ -89,11 +89,26 @@ pub enum Effect {
     Yank(String),
     /// Jump to the work items view and show this item's detail.
     OpenWorkItem(u32),
+    /// Jump to the work items view, show the detail, then offer an agent session.
+    StartAgent(u32),
+    /// Write the ticket snapshot and run `KZ_AGENT_COMMAND` (`main` does the I/O).
+    LaunchAgent(AgentLaunch),
     Status(String),
     /// Use this board team from now on and remember it for the project.
     SetTeam(String),
     /// Persist the remembered teams (`main` writes the settings file).
     SaveTeams(Teams),
+}
+
+/// A work item handed to an agent session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentLaunch {
+    pub id: u32,
+    pub title: String,
+    pub url: String,
+    pub rev: u32,
+    /// Markdown snapshot of the ticket, written to a file for the agent.
+    pub ticket: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -311,13 +326,19 @@ impl App {
                     let opened = self.work_items.open(id, &self.context);
                     out.extend(self.route(opened));
                 }
+                Effect::StartAgent(id) => {
+                    self.tab = Tab::WorkItems;
+                    let started = self.work_items.start_agent(id, &self.context);
+                    out.extend(self.route(started));
+                }
                 Effect::Status(status) => self.status = status,
                 Effect::SetTeam(team) => out.extend(self.set_team(team)),
                 Effect::Quit
                 | Effect::Edit { .. }
                 | Effect::Open(_)
                 | Effect::Yank(_)
-                | Effect::SaveTeams(_) => out.push(effect),
+                | Effect::SaveTeams(_)
+                | Effect::LaunchAgent(_) => out.push(effect),
             }
         }
         out
@@ -802,6 +823,21 @@ mod tests {
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Fetch(Request::Board(board::Request::Teams { .. }))
+        )));
+    }
+
+    #[test]
+    fn start_agent_switches_to_work_items_and_loads_the_detail() {
+        let mut app = app_with_project();
+        app.tab = Tab::Board;
+        let effects = app.route(vec![Effect::StartAgent(7)]);
+        assert_eq!(app.tab, Tab::WorkItems);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Fetch(Request::WorkItems(work_items::Request::Detail {
+                id: 7,
+                ..
+            }))
         )));
     }
 }

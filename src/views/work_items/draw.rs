@@ -72,7 +72,8 @@ impl State {
             .unwrap_or("work item");
         let block = panel(Line::from(format!(" {kind} #{} ", detail.id)).bold(), true)
             .title_bottom(
-                Line::from(" q back  s state  a assign  c comment  e edit  o open ").fg(MUTED),
+                Line::from(" q back  s state  a assign  c comment  e edit  C agent  o open ")
+                    .fg(MUTED),
             );
         let paragraph = Paragraph::new(detail_lines(detail))
             .block(block)

@@ -478,6 +478,10 @@ impl State {
             KeyCode::Char('L') => self.move_card(1, context),
             KeyCode::Char('[') => self.switch_iteration(-1, context),
             KeyCode::Char(']') => self.switch_iteration(1, context),
+            KeyCode::Char('C') => match self.selected_card(context) {
+                Some(item) => vec![Effect::StartAgent(item.id)],
+                None => Vec::new(),
+            },
             KeyCode::Enter => match self.selected_card(context) {
                 Some(item) => vec![Effect::OpenWorkItem(item.id)],
                 None => Vec::new(),
@@ -798,6 +802,7 @@ impl State {
             ("H L", "move card to previous/next state"),
             ("[ ]", "previous/next iteration"),
             ("Enter", "open work item"),
+            ("C", "start agent session for the card"),
             ("o", "open taskboard in browser"),
             ("y", "copy work item URL"),
             ("m", "only my cards"),

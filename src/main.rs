@@ -90,6 +90,12 @@ fn run(
                         app.status = format!("error: {error:#}");
                     }
                 }
+                Effect::LaunchAgent(launch) => {
+                    app.status = match launch_agent(&mut terminal, &launch) {
+                        Ok(status) => status,
+                        Err(error) => format!("error: {error:#}"),
+                    };
+                }
                 Effect::SaveTeams(teams) => {
                     if let Err(error) = teams.save() {
                         app.status = format!("error: team not remembered: {error:#}");
@@ -102,6 +108,7 @@ fn run(
                 // `App::route` consumes these before they reach the loop.
                 Effect::Confirm { .. }
                 | Effect::OpenWorkItem(_)
+                | Effect::StartAgent(_)
                 | Effect::Status(_)
                 | Effect::SetTeam(_) => {}
             }
@@ -191,6 +198,61 @@ fn edit_in_editor(terminal: &mut DefaultTerminal, text: &str) -> Result<Option<S
     Ok((!edited.is_empty() && edited != text.trim_end()).then_some(edited))
 }
 
+/// Plan mode first: the ticket is text from other people, so the agent proposes a plan
+/// before it acts on it.
+const AGENT_COMMAND: &str = r#"claude --permission-mode plan "$KZ_PROMPT""#;
+const AGENT_COMMAND_TMUX: &str =
+    r#"tmux new-window -c "$PWD" -n "kz-$KZ_ID" claude --permission-mode plan "$KZ_PROMPT""#;
+
+/// Writes the ticket snapshot and runs `KZ_AGENT_COMMAND` through `sh -c`. Ticket data
+/// reaches the command only as environment variables, never inside the command string,
+/// so titles written by other people cannot inject shell code.
+fn launch_agent(terminal: &mut DefaultTerminal, launch: &app::AgentLaunch) -> Result<String> {
+    let directory = cache::Cache::default_path()?
+        .parent()
+        .context("cache path has no parent")?
+        .join("tickets");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{}.md", launch.id));
+    std::fs::write(&path, &launch.ticket).with_context(|| format!("writing {}", path.display()))?;
+    let path = path.display().to_string();
+    let prompt = views::work_items::ticket::initial_prompt(launch, &path);
+    let command = agent_command(
+        std::env::var("KZ_AGENT_COMMAND").ok(),
+        std::env::var_os("TMUX").is_some(),
+    );
+
+    ratatui::restore();
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .env("KZ_ID", launch.id.to_string())
+        .env("KZ_TITLE", &launch.title)
+        .env("KZ_URL", &launch.url)
+        .env("KZ_REV", launch.rev.to_string())
+        .env("KZ_PROMPT_FILE", &path)
+        .env("KZ_PROMPT", prompt)
+        .status();
+    *terminal = ratatui::init();
+    terminal.clear()?;
+    let status = status.with_context(|| format!("starting {command}"))?;
+    if !status.success() {
+        bail!("agent command exited with {status}");
+    }
+    Ok(format!(
+        "agent session for #{} started, ticket in {path}",
+        launch.id
+    ))
+}
+
+fn agent_command(configured: Option<String>, in_tmux: bool) -> String {
+    match configured.filter(|command| !command.trim().is_empty()) {
+        Some(command) => command,
+        None if in_tmux => AGENT_COMMAND_TMUX.to_string(),
+        None => AGENT_COMMAND.to_string(),
+    }
+}
+
 fn open_in_browser(url: &str) -> Result<()> {
     Command::new("xdg-open")
         .arg(url)
@@ -231,6 +293,35 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_command_prefers_configuration_then_tmux() {
+        assert_eq!(
+            super::agent_command(Some("my-agent".into()), true),
+            "my-agent"
+        );
+        assert_eq!(
+            super::agent_command(Some("  ".into()), false),
+            super::AGENT_COMMAND
+        );
+        assert_eq!(super::agent_command(None, true), super::AGENT_COMMAND_TMUX);
+        assert_eq!(super::agent_command(None, false), super::AGENT_COMMAND);
+    }
+
+    #[test]
+    fn ticket_data_reaches_the_shell_only_as_variables() {
+        // A hostile title stays inert because the command string never contains it.
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '%s' "$KZ_TITLE""#)
+            .env("KZ_TITLE", "x\"; touch /tmp/kz-pwned; echo \"")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "x\"; touch /tmp/kz-pwned; echo \""
+        );
+    }
+
     #[test]
     fn base64_matches_rfc4648_vectors() {
         let cases = [

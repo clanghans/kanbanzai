@@ -26,6 +26,7 @@ const HALF_PAGE: u16 = 10;
 mod draw;
 #[cfg(test)]
 mod tests;
+pub mod ticket;
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -50,6 +51,8 @@ struct Detail {
     scroll: u16,
     /// `e` was pressed before the item had loaded.
     edit_when_loaded: bool,
+    /// `C` was pressed before the item had loaded.
+    agent_when_loaded: bool,
 }
 
 #[derive(Debug)]
@@ -434,6 +437,7 @@ impl State {
                 text: String::new(),
                 purpose: EditPurpose::WorkItems(Edit::Comment { id }),
             }],
+            KeyCode::Char('C') => self.start_agent(id, context),
             KeyCode::Char('e') => match self.content_edit(id) {
                 Some(edit) => vec![edit],
                 None => {
@@ -447,6 +451,32 @@ impl State {
             _ => return None,
         };
         Some(effects)
+    }
+
+    /// Shows the item's detail (so the ticket can be reviewed), then asks before
+    /// launching the agent command. Also used by the board's `C`.
+    pub fn start_agent(&mut self, id: u32, context: &Context) -> Vec<Effect> {
+        if let Some(confirm) = self.agent_confirm(id, context) {
+            return vec![confirm];
+        }
+        let effects = self.open(id, context);
+        if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id) {
+            detail.agent_when_loaded = true;
+        }
+        effects
+    }
+
+    /// `None` until the item's detail is open and loaded.
+    fn agent_confirm(&self, id: u32, context: &Context) -> Option<Effect> {
+        let (detail, comments) = self.detail.as_ref()?.loaded.as_ref()?;
+        if detail.item.id != id {
+            return None;
+        }
+        let url = context.scope()?.web(&format!("_workitems/edit/{id}"));
+        Some(Effect::Confirm {
+            prompt: format!("start agent session for #{id} with the ticket shown above?"),
+            then: vec![Effect::LaunchAgent(ticket::launch(detail, comments, url))],
+        })
     }
 
     /// Editor effect for title + description, `None` until the detail has loaded.
@@ -500,6 +530,9 @@ impl State {
                         detail.loaded = Some(loaded);
                         if std::mem::take(&mut detail.edit_when_loaded) {
                             return self.content_edit(id).into_iter().collect();
+                        }
+                        if std::mem::take(&mut detail.agent_when_loaded) {
+                            return self.agent_confirm(id, context).into_iter().collect();
                         }
                         Vec::new()
                     }
@@ -663,6 +696,7 @@ impl State {
                     loaded: None,
                     scroll: 0,
                     edit_when_loaded: false,
+                    agent_when_loaded: false,
                 })
             }
         }
@@ -694,6 +728,7 @@ impl State {
             ("c", "comment"),
             ("e", "edit title and description"),
             ("n", "new work item"),
+            ("C", "start agent session ($KZ_AGENT_COMMAND)"),
         ]
     }
 }
