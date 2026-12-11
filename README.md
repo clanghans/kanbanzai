@@ -38,6 +38,8 @@ kz
 | `o`, `y` | open in browser, copy URL |
 | `:org`, `:project` | switch organization, project (remembered per org) |
 | `Tab`, `Shift-Tab` after `:` | complete commands, orgs, projects, teams |
+| `s`, `a`, `c`, `e` | change state, assign to me, comment, edit (work items) |
+| `C` (Shift-c) | start a coding agent on the work item, see [Agent sessions](#agent-sessions) |
 | `]`, `[` (detail) | next, previous comment |
 | `t` (board), `:team [name]` | choose the board team |
 | `q`, `Ctrl-c` | quit |
