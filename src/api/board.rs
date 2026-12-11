@@ -29,6 +29,52 @@ pub struct IterationAttributes {
     pub time_frame: String,
 }
 
+impl Iteration {
+    /// True if `today` (`YYYY-MM-DD`) lies within the start and finish dates, both inclusive.
+    /// ADO's `timeFrame` is not enough: a team without an iteration covering today
+    /// still gets its last started one marked `current`.
+    pub fn covers(&self, today: &str) -> bool {
+        let day = |date: &Option<String>| {
+            date.as_deref()
+                .map(|date| date.get(..10).unwrap_or(date).to_string())
+        };
+        match (
+            day(&self.attributes.start_date),
+            day(&self.attributes.finish_date),
+        ) {
+            (Some(start), Some(finish)) => start.as_str() <= today && today <= finish.as_str(),
+            _ => false,
+        }
+    }
+}
+
+/// Today's UTC date as `YYYY-MM-DD`.
+pub fn today() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    date_from_days(seconds.div_euclid(86_400))
+}
+
+/// Civil date for days since 1970-01-01 (Howard Hinnant's `civil_from_days`).
+fn date_from_days(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// Work items planned in one iteration.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IterationItems {
@@ -134,6 +180,31 @@ pub mod tests {
         let mut list: ListResponse<Iteration> = serde_json::from_str(ITERATIONS).unwrap();
         sort_iterations(&mut list.value);
         list.value
+    }
+
+    #[test]
+    fn dates_from_days_since_epoch() {
+        assert_eq!(date_from_days(0), "1970-01-01");
+        assert_eq!(date_from_days(11_016), "2000-02-29");
+        assert_eq!(date_from_days(20_819), "2027-01-01");
+        assert_eq!(date_from_days(-1), "1969-12-31");
+    }
+
+    #[test]
+    fn covers_includes_both_ends_and_skips_undated() {
+        let list = iterations();
+        let sprint = list
+            .iter()
+            .find(|iteration| iteration.attributes.time_frame == "current")
+            .unwrap();
+        assert!(sprint.covers("2026-12-01"));
+        assert!(sprint.covers("2026-12-14"));
+        assert!(!sprint.covers("2026-12-15"));
+        let undated = list
+            .iter()
+            .find(|iteration| iteration.attributes.start_date.is_none())
+            .unwrap();
+        assert!(!undated.covers("2026-12-05"));
     }
 
     #[test]
