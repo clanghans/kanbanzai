@@ -505,7 +505,12 @@ impl State {
             .remembered_repos
             .get(detail.item.text("System.AreaPath"));
         let selected = remembered
-            .and_then(|repo| context.repos.iter().position(|known| known == repo))
+            .and_then(|repo| {
+                context
+                    .repos
+                    .iter()
+                    .position(|known| known == std::path::Path::new(repo))
+            })
             .map_or(0, |index| index + 1);
         let options = std::iter::once(NO_WORKTREE.to_string())
             .chain(context.repos.iter().map(|repo| workspace::display(repo)))

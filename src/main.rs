@@ -71,11 +71,17 @@ fn run(
     team: Option<String>,
 ) -> Result<()> {
     let (sender, receiver) = mpsc::channel::<(u64, Source, Response)>();
-    let (mut app, effects) = App::new(orgs, project, team, settings::Teams::load());
+    let (mut app, effects) = App::new(
+        orgs,
+        project,
+        team,
+        settings::Teams::load(),
+        settings::Choices::load(settings::PROJECTS),
+    );
     app.context.repos = workspace::root()
         .map(|root| workspace::main_checkouts(&root))
         .unwrap_or_default();
-    app.context.remembered_repos = settings::Repos::load();
+    app.context.remembered_repos = settings::Choices::load(settings::REPOS);
     let mut queue = VecDeque::from(effects);
 
     loop {
@@ -101,9 +107,9 @@ fn run(
                         Err(error) => format!("error: {error:#}"),
                     };
                 }
-                Effect::SaveRepos(repos) => {
-                    if let Err(error) = repos.save() {
-                        app.status = format!("error: repo not remembered: {error:#}");
+                Effect::SaveChoices(file, choices) => {
+                    if let Err(error) = choices.save(file) {
+                        app.status = format!("error: choice not remembered: {error:#}");
                     }
                 }
                 Effect::SaveTeams(teams) => {

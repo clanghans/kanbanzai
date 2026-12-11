@@ -265,6 +265,7 @@ mod tests {
             Some("VRTE-Adaptive".into()),
             None,
             Default::default(),
+            Default::default(),
         );
         app.online = false;
         app.cached_at = Some(crate::cache::now() - 840);

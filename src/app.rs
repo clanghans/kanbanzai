@@ -3,7 +3,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::api::{Me, Project, Scope};
 use std::path::PathBuf;
 
-use crate::settings::{Repos, Teams};
+use crate::settings::{self, Choices, Teams};
 use crate::views::{board, pull_requests, work_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub struct Context {
     /// Main checkouts in the workspace, offered for ticket worktrees.
     pub repos: Vec<PathBuf>,
     /// Repo chosen last per area path, preselected in the repo picker.
-    pub remembered_repos: Repos,
+    pub remembered_repos: Choices,
 }
 
 impl Context {
@@ -104,7 +104,8 @@ pub enum Effect {
     SetTeam(String),
     /// Persist the remembered teams (`main` writes the settings file).
     SaveTeams(Teams),
-    SaveRepos(Repos),
+    /// Persist remembered choices to this settings file.
+    SaveChoices(&'static str, Choices),
 }
 
 /// A work item handed to an agent session.
@@ -223,6 +224,8 @@ pub struct App {
     pub pull_requests: pull_requests::State,
     /// Board team per org and project, loaded from and saved to the settings file.
     pub teams: Teams,
+    /// Last project per org, opened on startup instead of the project picker.
+    pub last_projects: Choices,
 }
 
 impl App {
@@ -233,6 +236,7 @@ impl App {
         project: Option<String>,
         team: Option<String>,
         teams: Teams,
+        last_projects: Choices,
     ) -> (Self, Vec<Effect>) {
         let org = orgs.first().cloned().unwrap_or_default();
         let team = team.or_else(|| teams.get(&org, project.as_deref()?));
@@ -258,6 +262,7 @@ impl App {
             board: Default::default(),
             pull_requests: Default::default(),
             teams,
+            last_projects,
         };
         let effects = app.connect();
         (app, effects)
@@ -271,6 +276,14 @@ impl App {
         let mut effects = vec![Effect::Fetch(Request::Me {
             org: self.context.org.clone(),
         })];
+        let org = &self.context.org;
+        if self.context.project.is_none()
+            && let Some(project) = self.last_projects.get(org)
+        {
+            self.context.team = self.teams.get(org, project);
+            self.context.project = Some(project.to_string());
+            self.status = format!("project: {project} (:project to change)");
+        }
         if self.context.project.is_none() {
             self.mode = Mode::ProjectPicker { selected: 0 };
             effects.push(Effect::Fetch(Request::Projects {
@@ -293,9 +306,17 @@ impl App {
     fn set_project(&mut self, project: String) -> Vec<Effect> {
         self.status = format!("project: {project}");
         self.context.team = self.teams.get(&self.context.org, &project);
+        let mut effects = Vec::new();
+        if self.last_projects.set(&self.context.org, &project) {
+            effects.push(Effect::SaveChoices(
+                settings::PROJECTS,
+                self.last_projects.clone(),
+            ));
+        }
         self.context.project = Some(project);
         self.reset_views();
-        self.activate()
+        effects.extend(self.activate());
+        effects
     }
 
     fn set_team(&mut self, team: String) -> Vec<Effect> {
@@ -356,13 +377,13 @@ impl App {
                 | Effect::Open(_)
                 | Effect::Yank(_)
                 | Effect::SaveTeams(_)
-                | Effect::SaveRepos(_) => out.push(effect),
+                | Effect::SaveChoices(..) => out.push(effect),
                 Effect::LaunchAgent(launch) => {
                     if let Some(worktree) = &launch.worktree {
                         let repos = &mut self.context.remembered_repos;
-                        if repos.get(&launch.area) != Some(&worktree.main_checkout) {
-                            repos.set(&launch.area, &worktree.main_checkout);
-                            out.push(Effect::SaveRepos(repos.clone()));
+                        let repo = worktree.main_checkout.to_string_lossy();
+                        if repos.set(&launch.area, &repo) {
+                            out.push(Effect::SaveChoices(settings::REPOS, repos.clone()));
                         }
                     }
                     out.push(Effect::LaunchAgent(launch));
@@ -626,13 +647,20 @@ mod tests {
             Some("P".into()),
             None,
             Teams::default(),
+            Choices::default(),
         )
         .0
     }
 
     #[test]
     fn startup_without_project_fetches_projects_and_opens_picker() {
-        let (app, effects) = App::new(vec!["org-a".into()], None, None, Teams::default());
+        let (app, effects) = App::new(
+            vec!["org-a".into()],
+            None,
+            None,
+            Teams::default(),
+            Choices::default(),
+        );
         assert_eq!(app.mode, Mode::ProjectPicker { selected: 0 });
         assert!(effects.contains(&Effect::Fetch(Request::Projects {
             org: "org-a".into()
@@ -653,6 +681,7 @@ mod tests {
             Some("P".into()),
             None,
             Teams::default(),
+            Choices::default(),
         );
         assert_eq!(app.mode, Mode::Normal);
         assert!(effects.contains(&Effect::Fetch(Request::Me {
@@ -662,7 +691,13 @@ mod tests {
 
     #[test]
     fn picker_selects_project_with_vim_keys() {
-        let (mut app, _) = App::new(vec!["org-a".into()], None, None, Teams::default());
+        let (mut app, _) = App::new(
+            vec!["org-a".into()],
+            None,
+            None,
+            Teams::default(),
+            Choices::default(),
+        );
         app.on_response(
             0,
             Source::Live,
@@ -815,7 +850,13 @@ mod tests {
         let mut teams = Teams::default();
         teams.set("org-a", "P", "Platform");
         teams.set("org-a", "Q", "Quality");
-        let (mut app, _) = App::new(vec!["org-a".into()], Some("P".into()), None, teams.clone());
+        let (mut app, _) = App::new(
+            vec!["org-a".into()],
+            Some("P".into()),
+            None,
+            teams.clone(),
+            Choices::default(),
+        );
         assert_eq!(app.context.team.as_deref(), Some("Platform"));
         press(&mut app, ":project Q\n");
         assert_eq!(app.context.team.as_deref(), Some("Quality"));
@@ -827,6 +868,7 @@ mod tests {
             Some("P".into()),
             Some("Env".into()),
             teams,
+            Choices::default(),
         );
         assert_eq!(app.context.team.as_deref(), Some("Env"));
     }
@@ -885,12 +927,12 @@ mod tests {
             }),
         };
         let effects = app.route(vec![Effect::LaunchAgent(launch.clone())]);
-        let mut repos = Repos::default();
-        repos.set("P\\INFRA", std::path::Path::new("/ws/g/r/main"));
+        let mut repos = Choices::default();
+        repos.set("P\\INFRA", "/ws/g/r/main");
         assert_eq!(
             effects,
             [
-                Effect::SaveRepos(repos),
+                Effect::SaveChoices(settings::REPOS, repos),
                 Effect::LaunchAgent(launch.clone())
             ]
         );
@@ -899,5 +941,25 @@ mod tests {
             app.route(vec![Effect::LaunchAgent(launch.clone())]),
             [Effect::LaunchAgent(launch)]
         );
+    }
+
+    #[test]
+    fn remembered_project_skips_the_picker_and_a_new_choice_is_saved() {
+        let mut last = Choices::default();
+        last.set("org-a", "P");
+        let mut teams = Teams::default();
+        teams.set("org-a", "P", "Platform");
+        let (mut app, _) = App::new(vec!["org-a".into()], None, None, teams, last);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.context.project.as_deref(), Some("P"));
+        assert_eq!(app.context.team.as_deref(), Some("Platform"));
+
+        let effects = press(&mut app, ":project Q\n");
+        let mut expected = Choices::default();
+        expected.set("org-a", "Q");
+        assert!(effects.contains(&Effect::SaveChoices(settings::PROJECTS, expected)));
+        // Choosing the same project again saves nothing.
+        let effects = press(&mut app, ":project Q\n");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::SaveChoices(..))));
     }
 }

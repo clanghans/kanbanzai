@@ -1,8 +1,9 @@
 //! Remembered choices in `$XDG_CONFIG_HOME/kanbanzai/`, one tab separated line each:
-//! `teams.tsv` (`org project team`) and `repos.tsv` (`area-path repo-dir`).
+//! `teams.tsv` (`org project team`), `projects.tsv` (`org project`) and `repos.tsv`
+//! (`area-path repo-dir`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
@@ -47,40 +48,48 @@ impl Teams {
     }
 }
 
-/// Main checkout to create ticket worktrees in, per work item area path.
+/// A remembered `key<TAB>value` choice per line, e.g. the last project per org
+/// (`projects.tsv`) or the repo for ticket worktrees per area path (`repos.tsv`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Repos(BTreeMap<String, PathBuf>);
+pub struct Choices(BTreeMap<String, String>);
 
-impl Repos {
-    pub fn get(&self, area: &str) -> Option<&PathBuf> {
-        self.0.get(area)
+pub const PROJECTS: &str = "projects.tsv";
+pub const REPOS: &str = "repos.tsv";
+
+impl Choices {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
     }
 
-    pub fn set(&mut self, area: &str, repo: &Path) {
-        self.0.insert(area.to_string(), repo.to_path_buf());
+    /// `false` if `value` was already remembered (nothing to save).
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
+        self.0.insert(key.to_string(), value.to_string()).as_deref() != Some(value)
     }
 
     fn parse(text: &str) -> Self {
-        let entries = text.lines().filter_map(|line| {
-            let (area, repo) = line.split_once('\t')?;
-            Some((area.to_string(), PathBuf::from(repo.trim_end())))
-        });
-        Self(entries.collect())
+        let map = text
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once('\t')?;
+                Some((key.to_string(), value.trim_end().to_string()))
+            })
+            .collect();
+        Self(map)
     }
 
     fn render(&self) -> String {
         self.0
             .iter()
-            .map(|(area, repo)| format!("{area}\t{}\n", repo.display()))
+            .map(|(key, value)| format!("{key}\t{value}\n"))
             .collect()
     }
 
-    pub fn load() -> Self {
-        Self::parse(&read("repos.tsv"))
+    pub fn load(file: &str) -> Self {
+        Self::parse(&read(file))
     }
 
-    pub fn save(&self) -> Result<()> {
-        write("repos.tsv", &self.render())
+    pub fn save(&self, file: &str) -> Result<()> {
+        write(file, &self.render())
     }
 }
 
@@ -141,14 +150,12 @@ mod tests {
     }
 
     #[test]
-    fn repos_roundtrip_area_paths_with_backslashes() {
-        let mut repos = Repos::default();
-        repos.set("Project\\INFRA", Path::new("/ws/group/repo/main"));
-        let parsed = Repos::parse(&repos.render());
+    fn choices_roundtrip_area_paths_with_backslashes() {
+        let mut repos = Choices::default();
+        assert!(repos.set("Project\\INFRA", "/ws/group/repo/main"));
+        assert!(!repos.set("Project\\INFRA", "/ws/group/repo/main"));
+        let parsed = Choices::parse(&repos.render());
         assert_eq!(parsed, repos);
-        assert_eq!(
-            parsed.get("Project\\INFRA"),
-            Some(&PathBuf::from("/ws/group/repo/main"))
-        );
+        assert_eq!(parsed.get("Project\\INFRA"), Some("/ws/group/repo/main"));
     }
 }

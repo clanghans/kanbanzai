@@ -828,9 +828,7 @@ fn with_repos() -> Context {
 #[test]
 fn agent_offers_repos_and_preselects_the_remembered_one() {
     let mut context = with_repos();
-    context
-        .remembered_repos
-        .set("", std::path::Path::new("/ws/g/b/main"));
+    context.remembered_repos.set("", "/ws/g/b/main");
     let mut state = loaded();
     state.on_key(KeyEvent::from(KeyCode::Char('C')), &context);
     assert!(state.on_response(detail_response(1), &context).is_empty());
