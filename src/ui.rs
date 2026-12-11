@@ -4,6 +4,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListState, Paragraph, Tabs};
 
+use crate::api;
 use crate::app::{App, GLOBAL_HELP, Mode, Tab};
 
 /// Shared palette for views. Keep the TUI on these so it reads as one app.
@@ -34,35 +35,69 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let location = format!(
-        "{} / {} ",
-        app.context.org,
-        app.context.project.as_deref().unwrap_or("<no project>")
-    );
-    let [left, right] = Layout::horizontal([
+    let titles: Vec<String> = Tab::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| format!("{} {}", index + 1, tab.title()))
+        .collect();
+    // Brand, plus one space of padding on each side of a title and one divider.
+    let tabs_width: usize = BRAND.len() + titles.iter().map(|title| title.len() + 3).sum::<usize>();
+    let (badge, badge_color) = badge(app.online, app.cached_at.map(api::age), app.pending);
+    let project = app.context.project.as_deref().unwrap_or("<no project>");
+    let mut location = format!("  {} / {project} ", app.context.org);
+    if tabs_width + badge.chars().count() + location.chars().count() > usize::from(area.width) {
+        location = format!("  {project} ");
+    }
+    let right = Line::from(vec![
+        Span::styled(badge, Style::new().fg(badge_color)),
+        Span::raw(location).dim(),
+    ]);
+    let [left, right_area] = Layout::horizontal([
         Constraint::Fill(1),
-        Constraint::Length(location.chars().count() as u16),
+        Constraint::Length(right.width() as u16),
     ])
     .areas(area);
 
-    let titles = Tab::ALL
-        .iter()
-        .enumerate()
-        .map(|(index, tab)| format!("{} {}", index + 1, tab.title()));
     let selected = Tab::ALL.iter().position(|tab| *tab == app.tab);
     let tabs = Tabs::new(titles)
         .select(selected)
         .highlight_style(Style::new().fg(ACCENT).bold())
         .divider("│");
-    let brand = Span::styled(
-        " kanbanzai ",
-        Style::new().bg(ACCENT).fg(Color::Black).bold(),
-    );
+    let brand = Span::styled(BRAND, Style::new().bg(ACCENT).fg(Color::Black).bold());
     let [brand_area, tabs_area] =
-        Layout::horizontal([Constraint::Length(11), Constraint::Fill(1)]).areas(left);
+        Layout::horizontal([Constraint::Length(BRAND.len() as u16), Constraint::Fill(1)])
+            .areas(left);
     frame.render_widget(brand, brand_area);
     frame.render_widget(tabs, tabs_area);
-    frame.render_widget(Line::from(location).dim().right_aligned(), right);
+    frame.render_widget(right.right_aligned(), right_area);
+}
+
+const BRAND: &str = " kanbanzai ";
+
+/// Connection badge: live, offline (with the age of the cached data shown), or
+/// cached data that is still being refreshed. `cache_age` is in seconds.
+fn badge(online: bool, cache_age: Option<i64>, pending: usize) -> (String, Color) {
+    match (online, cache_age) {
+        (false, Some(age)) => (
+            format!("○ offline · cached {} ago", short_age(age)),
+            Color::Yellow,
+        ),
+        (false, None) => ("○ offline".into(), Color::Red),
+        (true, Some(age)) if pending > 0 => {
+            (format!("↻ cached {} ago", short_age(age)), Color::Cyan)
+        }
+        (true, _) => ("● live".into(), MUTED),
+    }
+}
+
+/// `42s`, `14m`, `3h`, `2d`.
+fn short_age(seconds: i64) -> String {
+    match seconds {
+        ..60 => format!("{}s", seconds.max(0)),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
 }
 
 fn draw_body(frame: &mut Frame, area: Rect, app: &App) {
@@ -185,4 +220,55 @@ pub fn popup(area: Rect, width: u16, height: u16) -> Rect {
         .flex(Flex::Center)
         .areas(area);
     area
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_short_ages() {
+        assert_eq!(short_age(-5), "0s");
+        assert_eq!(short_age(42), "42s");
+        assert_eq!(short_age(14 * 60 + 59), "14m");
+        assert_eq!(short_age(3 * 3600), "3h");
+        assert_eq!(short_age(2 * 86400 + 5), "2d");
+    }
+
+    #[test]
+    fn badge_shows_connection_and_cache_age() {
+        assert_eq!(badge(true, None, 0), ("● live".into(), MUTED));
+        assert_eq!(badge(true, Some(120), 0).0, "● live");
+        assert_eq!(badge(true, Some(120), 2).0, "↻ cached 2m ago");
+        assert_eq!(badge(false, Some(840), 0).0, "○ offline · cached 14m ago");
+        assert_eq!(badge(false, None, 3).0, "○ offline");
+    }
+
+    #[test]
+    fn header_fits_100_columns_offline() {
+        let (mut app, _) = App::new(
+            vec!["bosch-denso-common".into()],
+            Some("VRTE-Adaptive".into()),
+            None,
+        );
+        app.online = false;
+        app.cached_at = Some(crate::cache::now() - 840);
+        let backend = ratatui::backend::TestBackend::new(100, 1);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_header(frame, frame.area(), &app))
+            .unwrap();
+        let line: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(line.contains("3 Pull requests"), "{line}");
+        assert!(
+            line.contains("○ offline · cached 14m ago  VRTE-Adaptive"),
+            "{line}"
+        );
+    }
 }

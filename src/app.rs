@@ -122,6 +122,36 @@ pub enum EditPurpose {
     PullRequests(pull_requests::Edit),
 }
 
+/// Status line text for a failed read. Being offline is expected, the view keeps
+/// showing cached data and the full URL would only be noise.
+pub fn error_status(error: &anyhow::Error) -> String {
+    if is_offline(error) {
+        "offline, showing cached data".into()
+    } else {
+        format!("error: {error:#}")
+    }
+}
+
+/// Status line text for a failed write.
+pub fn write_error_status(error: &anyhow::Error) -> String {
+    if is_offline(error) {
+        "offline: writes disabled".into()
+    } else {
+        format!("error: {error:#}")
+    }
+}
+
+fn is_offline(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().starts_with("offline:"))
+}
+
+/// A write with an expected `rev` failed because the item changed on the server.
+pub fn is_stale_rev(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("changed since it was loaded")
+}
+
 pub const GLOBAL_HELP: &[(&str, &str)] = &[
     ("1 2 3  Tab", "switch view"),
     ("j k  g G", "move"),
@@ -293,7 +323,7 @@ impl App {
                 Vec::new()
             }
             Response::Me(Err(error)) | Response::Projects(Err(error)) => {
-                vec![Effect::Status(format!("error: {error:#}"))]
+                vec![Effect::Status(error_status(&error))]
             }
             Response::WorkItems(response) => self.work_items.on_response(response, context),
             Response::Board(response) => self.board.on_response(response, context),
@@ -657,6 +687,20 @@ mod tests {
         assert_eq!(app.cached_at, Some(100));
         app.on_response(0, Source::Live, Response::Me(Err(anyhow::anyhow!("x"))));
         assert_eq!(app.pending, pending - 1);
+    }
+
+    #[test]
+    fn offline_errors_are_short() {
+        let offline = anyhow::anyhow!("offline: GET https://dev.azure.com/x: connect error");
+        assert_eq!(error_status(&offline), "offline, showing cached data");
+        assert_eq!(write_error_status(&offline), "offline: writes disabled");
+        let other = anyhow::anyhow!("404: nope");
+        assert_eq!(error_status(&other), "error: 404: nope");
+        assert_eq!(write_error_status(&other), "error: 404: nope");
+
+        let mut app = app_with_project();
+        app.on_response(0, Source::Live, Response::Me(Err(offline)));
+        assert_eq!(app.status, "offline, showing cached data");
     }
 
     #[test]
