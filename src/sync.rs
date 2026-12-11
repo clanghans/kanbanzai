@@ -139,7 +139,10 @@ fn follow_ups(scope: &Scope, response: &Response) -> Vec<Request> {
             vec![Request::Board(board::Request::Items {
                 scope: scope.clone(),
                 team: team.clone(),
-                iteration_id: iterations[board::pick_iteration(iterations)].id.clone(),
+                iteration_id: iterations
+                    [board::pick_iteration(iterations, &crate::api::board::today())]
+                .id
+                .clone(),
             })]
         }
         Response::PullRequests(pull_requests::Response::List(Ok(rows))) => rows

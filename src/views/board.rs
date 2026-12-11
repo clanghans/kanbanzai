@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Result, bail};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use serde_json::{Value, json};
 
-use crate::api::board::Iteration;
+use crate::api::board::{Iteration, today};
 use crate::api::work_items::{LIST_FIELDS, State as WorkItemState, WorkItem, field_patch};
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, Effect};
@@ -85,22 +85,41 @@ pub fn execute(client: &Client, request: Request) -> Response {
     }
 }
 
-fn load_iterations(
+/// The team's iterations. Without a team: the first of my teams with an iteration
+/// covering today. Shared with `kz mcp`.
+pub fn load_iterations(
     client: &Client,
     scope: &Scope,
     team: Option<String>,
 ) -> Result<(String, Vec<Iteration>)> {
-    let team = match team {
-        Some(team) => team,
-        None => client
-            .my_teams(scope)?
-            .into_iter()
-            .next()
-            .map(|team| team.name)
-            .context("you are in no team of this project, use :team <name>")?,
-    };
-    let iterations = client.iterations(scope, &team)?;
-    Ok((team, iterations))
+    if let Some(team) = team {
+        let iterations = client.iterations(scope, &team)?;
+        return Ok((team, iterations));
+    }
+    // The first team with an iteration covering today. Membership order says nothing
+    // about which team runs real sprints (e.g. a PI-only planning team comes first).
+    let today = today();
+    let mut first = None;
+    let mut last_error = None;
+    for team in client.my_teams(scope)? {
+        // A team without iterations (e.g. a program-level team) must not stop the search.
+        let iterations = match client.iterations(scope, &team.name) {
+            Ok(iterations) => iterations,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        if iterations.iter().any(|iteration| iteration.covers(&today)) {
+            return Ok((team.name, iterations));
+        }
+        first.get_or_insert((team.name, iterations));
+    }
+    match (first, last_error) {
+        (Some(first), _) => Ok(first),
+        (None, Some(error)) => Err(error),
+        (None, None) => bail!("you are in no team of this project, use :team <name>"),
+    }
 }
 
 fn load_items(client: &Client, scope: &Scope, team: &str, iteration_id: &str) -> Result<Items> {
@@ -126,13 +145,29 @@ fn state_patch(state: &str) -> Value {
     field_patch(&[("System.State", json!(state))])
 }
 
-/// The current iteration, else the latest past one, else the first.
-pub fn pick_iteration(iterations: &[Iteration]) -> usize {
+/// The iteration covering `today` (the innermost one: a sprint wins over its PI),
+/// else the one ADO marks current, else the latest past one, else the first.
+pub fn pick_iteration(iterations: &[Iteration], today: &str) -> usize {
     let in_frame =
         |name: &'static str| move |iteration: &Iteration| iteration.attributes.time_frame == name;
     iterations
         .iter()
-        .position(in_frame("current"))
+        .enumerate()
+        .filter(|(_, iteration)| iteration.covers(today))
+        // Latest start, then earliest finish. ISO dates compare correctly as strings.
+        .max_by(|(_, a), (_, b)| {
+            let a_dates = (
+                &a.attributes.start_date,
+                std::cmp::Reverse(&a.attributes.finish_date),
+            );
+            let b_dates = (
+                &b.attributes.start_date,
+                std::cmp::Reverse(&b.attributes.finish_date),
+            );
+            a_dates.cmp(&b_dates)
+        })
+        .map(|(index, _)| index)
+        .or_else(|| iterations.iter().position(in_frame("current")))
         .or_else(|| iterations.iter().rposition(in_frame("past")))
         .unwrap_or(0)
 }
@@ -439,7 +474,7 @@ impl State {
                         Vec::new()
                     }
                     None => {
-                        self.iteration = pick_iteration(&self.iterations);
+                        self.iteration = pick_iteration(&self.iterations, &today());
                         self.load_items(context)
                     }
                 }
@@ -791,10 +826,39 @@ mod tests {
     fn picks_latest_past_iteration_without_current() {
         let mut list = iterations();
         list[1].attributes.time_frame = "past".into();
-        assert_eq!(pick_iteration(&list), 1);
+        assert_eq!(pick_iteration(&list, "2030-01-01"), 1);
         list.iter_mut()
             .for_each(|iteration| iteration.attributes.time_frame = "future".into());
-        assert_eq!(pick_iteration(&list), 0);
+        assert_eq!(pick_iteration(&list, "2030-01-01"), 0);
+    }
+
+    #[test]
+    fn date_beats_a_stale_current_label() {
+        let mut list = iterations();
+        // ADO marks an ended iteration current when nothing covers today.
+        list[1].attributes.time_frame = "current".into();
+        let covering = list
+            .iter()
+            .position(|iteration| iteration.covers("2026-11-20"))
+            .unwrap();
+        assert_ne!(covering, 1);
+        assert_eq!(pick_iteration(&list, "2026-11-20"), covering);
+    }
+
+    #[test]
+    fn sprint_wins_over_its_program_increment() {
+        let mut list = iterations();
+        let mut increment = list[1].clone();
+        increment.id = "pi".into();
+        increment.attributes.start_date = Some("2026-11-01T00:00:00Z".into());
+        increment.attributes.finish_date = Some("2027-01-31T00:00:00Z".into());
+        increment.attributes.time_frame = "past".into();
+        list.insert(0, increment);
+        let index = pick_iteration(&list, "2026-12-05");
+        assert_eq!(
+            list[index].attributes.start_date.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
     }
 
     #[test]

@@ -239,16 +239,8 @@ impl Server {
         let team = arguments.text("team")?;
         let wanted = arguments.text("iteration")?;
         let ((team, iteration, items), source) = self.read(|client| {
-            let team = match team {
-                Some(team) => team.to_string(),
-                None => client
-                    .my_teams(&scope)?
-                    .into_iter()
-                    .next()
-                    .map(|team| team.name)
-                    .context("you are in no team of this project, pass `team`")?,
-            };
-            let iterations = client.iterations(&scope, &team)?;
+            let (team, iterations) =
+                crate::views::board::load_iterations(client, &scope, team.map(String::from))?;
             let iteration = pick_iteration(&iterations, wanted)?.clone();
             let planned = client.iteration_items(&scope, &team, &iteration.id)?;
             let items = match planned.ids.is_empty() {
@@ -635,21 +627,17 @@ fn assignee_id(item: &WorkItem) -> Option<&str> {
     item.fields.get("System.AssignedTo")?["id"].as_str()
 }
 
-/// The current iteration by default, else the latest past one, else the first.
+/// The named iteration, by default the one the TUI board opens.
 fn pick_iteration<'a>(iterations: &'a [Iteration], wanted: Option<&str>) -> Result<&'a Iteration> {
-    let in_frame = |frame: &'static str| {
-        move |iteration: &&Iteration| iteration.attributes.time_frame == frame
-    };
     let picked = match wanted {
         Some(wanted) => iterations.iter().find(|iteration| {
             iteration.name.eq_ignore_ascii_case(wanted)
                 || iteration.path.eq_ignore_ascii_case(wanted)
         }),
-        None => iterations
-            .iter()
-            .find(in_frame("current"))
-            .or_else(|| iterations.iter().rfind(in_frame("past")))
-            .or(iterations.first()),
+        None => iterations.get(crate::views::board::pick_iteration(
+            iterations,
+            &crate::api::board::today(),
+        )),
     };
     picked.with_context(|| {
         let names: Vec<&str> = iterations.iter().map(|i| i.name.as_str()).collect();
