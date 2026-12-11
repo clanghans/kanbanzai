@@ -15,13 +15,14 @@ fn scope() -> Scope {
 }
 
 fn item(id: u32, kind: &str, state: &str, title: &str) -> WorkItem {
-    serde_json::from_value(json!({"id": id, "fields": {
+    // Distinct revs per item, so tests notice a rev taken from the wrong item.
+    serde_json::from_value(json!({"id": id, "rev": id * 10, "fields": {
         "System.WorkItemType": kind, "System.State": state, "System.Title": title}}))
     .unwrap()
 }
 
 fn detail(id: u32, description: &str, format: &str) -> WorkItemDetail {
-    serde_json::from_value(json!({"id": id, "fields": {
+    serde_json::from_value(json!({"id": id, "rev": 7, "fields": {
             "System.WorkItemType": "Task", "System.State": "Active",
             "System.Title": "Fix it", "System.Description": description},
         "multilineFieldsFormat": {"System.Description": format},
@@ -293,6 +294,7 @@ fn state_change_picks_from_fetched_states_behind_confirm() {
         Request::Update {
             scope: scope(),
             id: 2,
+            expected_rev: 20,
             patch: json!([{"op": "add", "path": "/fields/System.State", "value": "Closed"}]),
             summary: "#2 is now Closed".into(),
         }
@@ -318,7 +320,8 @@ fn assign_to_me_is_confirmed() {
         *request,
         Request::AssignToMe {
             scope: scope(),
-            id: 1
+            id: 1,
+            expected_rev: 10,
         }
     );
 }
@@ -369,6 +372,7 @@ fn edit_waits_for_detail_and_keeps_format() {
     let edit = Edit::Content {
         id: 1,
         markdown: false,
+        rev: 7,
     };
     assert_eq!(
         effects,
@@ -385,6 +389,7 @@ fn edit_waits_for_detail_and_keeps_format() {
         Request::Update {
             scope: scope(),
             id: 1,
+            expected_rev: 7,
             patch: content_patch("New title", "<p>new</p>", false),
             summary: "#1 saved".into(),
         }
@@ -408,7 +413,8 @@ fn edit_in_loaded_markdown_detail_opens_editor_directly() {
         [Effect::Edit {
             purpose: EditPurpose::WorkItems(Edit::Content {
                 id: 1,
-                markdown: true
+                markdown: true,
+                rev: 7,
             }),
             ..
         }]
@@ -463,7 +469,13 @@ fn new_item_picks_type_then_editor_then_confirm() {
 fn save_refreshes_list_and_open_detail() {
     let mut state = loaded();
     press(&mut state, "\n");
-    let effects = state.on_response(Response::Saved(Ok((1, "#1 saved".into()))), &context());
+    let effects = state.on_response(
+        Response::Saved {
+            id: 1,
+            result: Ok("#1 saved".into()),
+        },
+        &context(),
+    );
     assert_eq!(effects[0], Effect::Status("#1 saved".into()));
     assert!(effects.contains(&fetch(Request::Detail {
         scope: scope(),
@@ -473,8 +485,179 @@ fn save_refreshes_list_and_open_detail() {
         effect,
         Effect::Fetch(app::Request::WorkItems(Request::Query { .. }))
     )));
-    let effects = state.on_response(Response::Saved(Err(anyhow::anyhow!("denied"))), &context());
+    let effects = state.on_response(
+        Response::Saved {
+            id: 1,
+            result: Err(anyhow::anyhow!("denied")),
+        },
+        &context(),
+    );
     assert_eq!(effects, vec![Effect::Status("error: denied".into())]);
+}
+
+#[test]
+fn stale_rev_reloads_the_item() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    let effects = state.on_response(
+        Response::Saved {
+            id: 1,
+            result: Err(anyhow::anyhow!(
+                "#1 changed since it was loaded, refresh and retry (412)"
+            )),
+        },
+        &context(),
+    );
+    assert!(matches!(&effects[0], Effect::Status(s) if s.contains("changed since")));
+    assert!(effects.contains(&fetch(Request::Detail {
+        scope: scope(),
+        id: 1
+    })));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Fetch(app::Request::WorkItems(Request::Query { .. }))
+    )));
+}
+
+#[test]
+fn offline_write_is_refused_briefly() {
+    let mut state = loaded();
+    let effects = state.on_response(
+        Response::Saved {
+            id: 1,
+            result: Err(anyhow::anyhow!(
+                "offline: PATCH https://dev.azure.com/x: refused"
+            )),
+        },
+        &context(),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Status("offline: writes disabled".into())]
+    );
+}
+
+#[test]
+fn state_change_uses_the_detail_rev_when_open() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Ok((detail(1, "", "markdown"), vec![])),
+        },
+        &context(),
+    );
+    press(&mut state, "s");
+    state.on_response(
+        Response::States {
+            id: 1,
+            result: Ok(vec!["Active".into(), "Closed".into()]),
+        },
+        &context(),
+    );
+    let effects = press(&mut state, "j\n");
+    let (_, request) = confirmed(&effects);
+    assert!(matches!(
+        request,
+        Request::Update {
+            expected_rev: 7,
+            ..
+        }
+    ));
+}
+
+fn query_response(state: &State, ids: &[u32]) -> Response {
+    Response::Query {
+        wiql: state.wiql(),
+        result: Ok(ids
+            .iter()
+            .map(|id| item(*id, "Task", "New", &format!("Item {id}")))
+            .collect()),
+    }
+}
+
+#[test]
+fn second_query_response_keeps_the_selected_item() {
+    let mut state = State::default();
+    state.on_activate(&context());
+    state.on_response(query_response(&state, &[1, 2, 3]), &context());
+    assert!(!state.loading, "cached response shows immediately");
+    press(&mut state, "j");
+    assert_eq!(state.current_id(), Some(2));
+    // Live answer: a new item on top, the selected one moved down.
+    state.on_response(query_response(&state, &[4, 1, 2, 3]), &context());
+    assert_eq!(state.current_id(), Some(2));
+    // Selected item gone: the cursor stays in place, clamped.
+    press(&mut state, "G");
+    state.on_response(query_response(&state, &[4, 1]), &context());
+    assert_eq!(state.current_id(), Some(1));
+}
+
+#[test]
+fn second_detail_response_keeps_pane_and_scroll() {
+    let mut state = loaded();
+    press(&mut state, "\n");
+    let response = || Response::Detail {
+        id: 1,
+        result: Ok((detail(1, "line\n".repeat(30).as_str(), "markdown"), vec![])),
+    };
+    state.on_response(response(), &context());
+    press(&mut state, "jjj");
+    state.on_response(response(), &context());
+    assert_eq!(state.detail.as_ref().unwrap().scroll, 3);
+    // A failing live response (offline) keeps the cached detail.
+    let effects = state.on_response(
+        Response::Detail {
+            id: 1,
+            result: Err(anyhow::anyhow!(
+                "offline: GET https://dev.azure.com/x: refused"
+            )),
+        },
+        &context(),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Status("offline, showing cached data".into())]
+    );
+    assert!(state.detail.as_ref().unwrap().loaded.is_some());
+}
+
+#[test]
+fn offline_query_error_keeps_cached_items() {
+    let mut state = loaded();
+    let effects = state.on_response(
+        Response::Query {
+            wiql: state.wiql(),
+            result: Err(anyhow::anyhow!(
+                "offline: POST https://dev.azure.com/x: refused"
+            )),
+        },
+        &context(),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Status("offline, showing cached data".into())]
+    );
+    assert_eq!(state.items.len(), 2);
+}
+
+#[test]
+fn second_states_response_does_not_reopen_the_picker() {
+    let mut state = loaded();
+    press(&mut state, "s");
+    let states = || Response::States {
+        id: 1,
+        result: Ok(vec!["New".into(), "Active".into(), "Closed".into()]),
+    };
+    state.on_response(states(), &context());
+    press(&mut state, "j");
+    // Live answer while the picker is open keeps the cursor.
+    state.on_response(states(), &context());
+    assert_eq!(state.picker.as_ref().unwrap().selected, 1);
+    press(&mut state, "q");
+    state.on_response(states(), &context());
+    assert!(state.picker.is_none());
 }
 
 #[test]

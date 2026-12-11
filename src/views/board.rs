@@ -32,9 +32,11 @@ pub enum Request {
         team: String,
         iteration_id: String,
     },
+    /// `expected_rev` makes ADO reject the move if the item changed meanwhile.
     Move {
         scope: Scope,
         id: u32,
+        expected_rev: u32,
         state: String,
     },
 }
@@ -71,9 +73,14 @@ pub fn execute(client: &Client, request: Request) -> Response {
             result: load_items(client, &scope, &team, &iteration_id),
             iteration_id,
         },
-        Request::Move { scope, id, state } => Response::Moved {
+        Request::Move {
+            scope,
             id,
-            result: client.update_work_item(&scope, id, None, &state_patch(&state)),
+            expected_rev,
+            state,
+        } => Response::Moved {
+            id,
+            result: client.update_work_item(&scope, id, Some(expected_rev), &state_patch(&state)),
         },
     }
 }
@@ -120,7 +127,7 @@ fn state_patch(state: &str) -> Value {
 }
 
 /// The current iteration, else the latest past one, else the first.
-fn pick_iteration(iterations: &[Iteration]) -> usize {
+pub fn pick_iteration(iterations: &[Iteration]) -> usize {
     let in_frame =
         |name: &'static str| move |iteration: &Iteration| iteration.attributes.time_frame == name;
     iterations
@@ -286,6 +293,22 @@ impl State {
             .copied()
     }
 
+    /// Moves the cursor to card `id`. False if it is not shown.
+    fn follow(&mut self, id: u32, context: &Context) -> bool {
+        for column in 0..self.columns.len() {
+            if let Some(position) = self
+                .cards(column, context)
+                .iter()
+                .position(|item| item.id == id)
+            {
+                self.column = column;
+                self.nav.selected = position;
+                return true;
+            }
+        }
+        false
+    }
+
     fn select_column(&mut self, column: usize, context: &Context) {
         self.column = column.min(self.columns.len().saturating_sub(1));
         let len = self.cards(self.column, context).len();
@@ -319,6 +342,7 @@ impl State {
             then: vec![fetch(Request::Move {
                 scope,
                 id: item.id,
+                expected_rev: item.rev,
                 state: state.to_string(),
             })],
         }]
@@ -396,13 +420,29 @@ impl State {
         Some(effects)
     }
 
+    /// Every fetch may answer twice, from the cache and then live. A repeated answer
+    /// keeps the iteration and the selected card.
     pub fn on_response(&mut self, response: Response, context: &Context) -> Vec<Effect> {
         match response {
             Response::Iterations(Ok((team, iterations))) => {
-                self.iteration = pick_iteration(&iterations);
+                let shown = self
+                    .iterations
+                    .get(self.iteration)
+                    .filter(|_| self.team.as_ref() == Some(&team))
+                    .and_then(|shown| iterations.iter().position(|other| other.id == shown.id));
                 self.team = Some(team);
                 self.iterations = iterations;
-                self.load_items(context)
+                match shown {
+                    // Its items are already requested.
+                    Some(index) => {
+                        self.iteration = index;
+                        Vec::new()
+                    }
+                    None => {
+                        self.iteration = pick_iteration(&self.iterations);
+                        self.load_items(context)
+                    }
+                }
             }
             Response::Items {
                 iteration_id,
@@ -412,12 +452,15 @@ impl State {
                 if current.is_none_or(|iteration| iteration.id != iteration_id) {
                     return Vec::new();
                 }
+                let selected = self.selected_card(context).map(|item| item.id);
                 self.loading = false;
                 self.columns = build_columns(&items.states, &items.work_items);
                 self.items = items.work_items;
                 self.parents = items.parents;
                 self.states = items.states;
-                self.select_column(self.column, context);
+                if !selected.is_some_and(|id| self.follow(id, context)) {
+                    self.select_column(self.column, context);
+                }
                 Vec::new()
             }
             Response::Moved {
@@ -430,22 +473,26 @@ impl State {
                 }
                 self.columns = build_columns(&self.states, &self.items);
                 // Follow the card into its new column.
-                if let Some(column) = self.columns.iter().position(|name| *name == state) {
-                    self.column = column;
-                    let cards = self.cards(column, context);
-                    self.nav.selected = cards.iter().position(|item| item.id == id).unwrap_or(0);
+                if !self.follow(id, context) {
+                    self.select_column(self.column, context);
                 }
                 vec![Effect::Status(format!("#{id} moved to {state}"))]
+            }
+            Response::Moved {
+                result: Err(error), ..
+            } => {
+                let mut effects = vec![Effect::Status(app::write_error_status(&error))];
+                if app::is_stale_rev(&error) {
+                    effects.extend(self.load_items(context));
+                }
+                effects
             }
             Response::Iterations(Err(error))
             | Response::Items {
                 result: Err(error), ..
-            }
-            | Response::Moved {
-                result: Err(error), ..
             } => {
                 self.loading = false;
-                vec![Effect::Status(format!("error: {error:#}"))]
+                vec![Effect::Status(app::error_status(&error))]
             }
         }
     }
@@ -601,7 +648,11 @@ mod tests {
         if !assignee.is_empty() {
             fields.insert("System.AssignedTo".into(), json!({"displayName": assignee}));
         }
-        WorkItem { id, rev: 1, fields }
+        WorkItem {
+            id,
+            rev: id * 10,
+            fields,
+        }
     }
 
     fn states(list: &[(&str, &str)]) -> Vec<WorkItemState> {
@@ -821,6 +872,7 @@ mod tests {
                 then: vec![fetch(Request::Move {
                     scope: scope(),
                     id: 3,
+                    expected_rev: 30,
                     state: "Resolved".into()
                 })],
             }]
@@ -833,6 +885,7 @@ mod tests {
             &[fetch(Request::Move {
                 scope: scope(),
                 id: 4,
+                expected_rev: 40,
                 state: "Active".into()
             })]
         );
@@ -845,6 +898,99 @@ mod tests {
             press(&mut state, "H"),
             [Effect::Status("#1 has no previous state".into())]
         );
+    }
+
+    fn items_response(work_items: Vec<WorkItem>) -> Response {
+        Response::Items {
+            iteration_id: "b".into(),
+            result: Ok(Items {
+                work_items,
+                parents: HashSet::new(),
+                states: type_states(),
+            }),
+        }
+    }
+
+    #[test]
+    fn second_iterations_response_keeps_the_shown_iteration() {
+        let mut state = loaded();
+        press(&mut state, "]");
+        assert_eq!(state.iteration, 2);
+        let effects = state.on_response(
+            Response::Iterations(Ok(("Platform Team".into(), iterations()))),
+            &context(),
+        );
+        assert!(effects.is_empty(), "no second items request");
+        assert_eq!(state.iteration, 2);
+    }
+
+    #[test]
+    fn second_items_response_keeps_the_selected_card() {
+        let mut state = loaded();
+        press(&mut state, "lj");
+        assert_eq!(selected_id(&state), Some(3));
+        // Live answer: a new card above it and #2 moved on.
+        state.on_response(
+            items_response(vec![
+                item(1, "User Story", "New", "Plan the thing", ""),
+                item(8, "User Story", "Active", "New card", ""),
+                item(3, "User Story", "Active", "Test it", ""),
+                item(2, "User Story", "Closed", "Build it", ""),
+            ]),
+            &context(),
+        );
+        assert_eq!(state.columns[state.column], "Active");
+        assert_eq!(selected_id(&state), Some(3));
+        // The card is gone: the cursor stays in its column, clamped.
+        state.on_response(
+            items_response(vec![
+                item(1, "User Story", "New", "Plan the thing", ""),
+                item(8, "User Story", "Active", "New card", ""),
+            ]),
+            &context(),
+        );
+        assert_eq!(selected_id(&state), Some(8));
+    }
+
+    #[test]
+    fn offline_items_error_keeps_the_cached_board() {
+        let mut state = loaded();
+        let effects = state.on_response(
+            Response::Items {
+                iteration_id: "b".into(),
+                result: Err(anyhow::anyhow!(
+                    "offline: GET https://dev.azure.com/x: refused"
+                )),
+            },
+            &context(),
+        );
+        assert_eq!(
+            effects,
+            [Effect::Status("offline, showing cached data".into())]
+        );
+        assert_eq!(state.items.len(), 7);
+        assert!(!state.loading);
+    }
+
+    #[test]
+    fn failed_moves_report_offline_or_reload_when_stale() {
+        let mut state = loaded();
+        let moved = |message: &str| Response::Moved {
+            id: 1,
+            result: Err(anyhow::anyhow!("{message}")),
+        };
+        assert_eq!(
+            state.on_response(moved("offline: PATCH https://dev.azure.com/x"), &context()),
+            [Effect::Status("offline: writes disabled".into())]
+        );
+        let effects = state.on_response(
+            moved("#1 changed since it was loaded, refresh and retry"),
+            &context(),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Fetch(app::Request::Board(Request::Items { .. }))
+        )));
     }
 
     #[test]
