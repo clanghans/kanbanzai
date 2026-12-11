@@ -1,9 +1,8 @@
 use anyhow::{Context, Result};
-use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{BASE, Client, ListResponse, Scope, encode};
+use super::{BASE, Client, ListResponse, Mode, Scope, encode};
 
 /// Fields shown in lists and on the board.
 pub const LIST_FIELDS: &[&str] = &[
@@ -198,6 +197,29 @@ pub fn content_patch(title: &str, description: &str, markdown: bool) -> Value {
     patch
 }
 
+/// Prepends `{"op": "test", "path": "/rev", "value": rev}` to a JSON Patch array.
+pub fn with_rev_check(expected_rev: Option<u32>, patch: &Value) -> Value {
+    let Some(rev) = expected_rev else {
+        return patch.clone();
+    };
+    let mut operations = vec![json!({"op": "test", "path": "/rev", "value": rev})];
+    operations.extend(patch.as_array().into_iter().flatten().cloned());
+    Value::Array(operations)
+}
+
+/// ADO answers a failed `test /rev` with 412 or a "TF401319"/"test operation" message.
+fn stale_rev_error(error: anyhow::Error, id: u32) -> anyhow::Error {
+    let message = format!("{error:#}");
+    let stale = message.contains("412")
+        || message.contains("TF401319")
+        || message.to_lowercase().contains("test operation");
+    if stale {
+        anyhow::anyhow!("#{id} changed since it was loaded, refresh and retry ({message})")
+    } else {
+        error
+    }
+}
+
 /// One JSON Patch `add` operation per field (add also replaces).
 pub fn field_patch(changes: &[(&str, Value)]) -> Value {
     Value::Array(
@@ -213,18 +235,34 @@ impl Client {
     pub fn work_items(&self, scope: &Scope, ids: &[u32], fields: &[&str]) -> Result<Vec<WorkItem>> {
         let mut items = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(BATCH_LIMIT) {
-            let list: ListResponse<WorkItem> = self.post(
+            let list: ListResponse<WorkItem> = self.query(
                 &scope.api("wit/workitemsbatch"),
                 &json!({"ids": chunk, "fields": fields}),
             )?;
             items.extend(list.value);
         }
         sort_like(&mut items, ids);
+        if self.mode() == Mode::Live {
+            // Feeds offline search (`kz mcp`). Losing it only costs search results.
+            let _ = self
+                .cache()
+                .upsert_work_items(&scope.org, &scope.project, &items);
+        }
         Ok(items)
     }
 
-    pub fn update_work_item(&self, scope: &Scope, id: u32, patch: &Value) -> Result<WorkItem> {
-        self.patch(&scope.api(&format!("wit/workitems/{id}")), patch)
+    /// With `expected_rev`, ADO rejects the update if the item changed since that
+    /// revision (JSON Patch `test` op), so writes based on stale data fail.
+    pub fn update_work_item(
+        &self,
+        scope: &Scope,
+        id: u32,
+        expected_rev: Option<u32>,
+        patch: &Value,
+    ) -> Result<WorkItem> {
+        let patch = with_rev_check(expected_rev, patch);
+        self.patch(&scope.api(&format!("wit/workitems/{id}")), &patch)
+            .map_err(|error| stale_rev_error(error, id))
     }
 
     pub fn work_item_states(&self, scope: &Scope, kind: &str) -> Result<Vec<State>> {
@@ -235,7 +273,7 @@ impl Client {
 
     /// Runs a flat WIQL query and fetches the list fields of the result, in query order.
     pub fn query_work_items(&self, scope: &Scope, query: &str) -> Result<Vec<WorkItem>> {
-        let result: WiqlResult = self.post(&wiql_url(scope), &json!({"query": query}))?;
+        let result: WiqlResult = self.query(&wiql_url(scope), &json!({"query": query}))?;
         let ids: Vec<u32> = result.work_items.iter().map(|item| item.id).collect();
         self.work_items(scope, &ids, LIST_FIELDS)
     }
@@ -254,14 +292,8 @@ impl Client {
         self.post(&add_comment_url(scope, id), &json!({"text": text}))
     }
 
-    /// Create is a POST with a JSON Patch body, which `Client::post` does not send.
     pub fn create_work_item(&self, scope: &Scope, kind: &str, patch: &Value) -> Result<WorkItem> {
-        self.send(
-            Method::POST,
-            &create_url(scope, kind),
-            Some(patch),
-            "application/json-patch+json",
-        )
+        self.post_patch(&create_url(scope, kind), patch)
     }
 
     /// The sign-in name (email) of the PAT owner. `System.AssignedTo` resolves it
@@ -462,5 +494,30 @@ mod tests {
             patch,
             json!([{"op": "add", "path": "/fields/System.State", "value": "Active"}])
         );
+    }
+
+    #[test]
+    fn rev_check_is_prepended_to_patch() {
+        let patch = field_patch(&[("System.State", json!("Active"))]);
+        assert_eq!(with_rev_check(None, &patch), patch);
+        assert_eq!(
+            with_rev_check(Some(7), &patch),
+            json!([
+                {"op": "test", "path": "/rev", "value": 7},
+                {"op": "add", "path": "/fields/System.State", "value": "Active"}
+            ])
+        );
+    }
+
+    #[test]
+    fn stale_rev_errors_get_a_clear_message() {
+        let error = stale_rev_error(anyhow::anyhow!("412 Precondition Failed: TF401319"), 5);
+        assert!(
+            error
+                .to_string()
+                .starts_with("#5 changed since it was loaded")
+        );
+        let other = stale_rev_error(anyhow::anyhow!("500: boom"), 5);
+        assert_eq!(other.to_string(), "500: boom");
     }
 }

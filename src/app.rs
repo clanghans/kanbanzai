@@ -100,6 +100,14 @@ pub enum Request {
     PullRequests(pull_requests::Request),
 }
 
+/// Where a response came from. Every fetch yields at most one `Cache` response
+/// (immediately, if everything was cached) followed by exactly one `Live` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Cache { fetched_at: i64 },
+    Live,
+}
+
 pub enum Response {
     Me(anyhow::Result<Me>),
     Projects(anyhow::Result<Vec<Project>>),
@@ -136,6 +144,10 @@ pub struct App {
     pub projects: Vec<Project>,
     pub status: String,
     pub pending: usize,
+    /// Set by `main` from the client after every loop iteration.
+    pub online: bool,
+    /// `fetched_at` of the cached data currently shown, until live data replaces it.
+    pub cached_at: Option<i64>,
     pub tick: usize,
     /// Bumped on org/project change. Responses from an older generation are dropped.
     pub generation: u64,
@@ -165,6 +177,8 @@ impl App {
             projects: Vec::new(),
             status: String::new(),
             pending: 0,
+            online: true,
+            cached_at: None,
             tick: 0,
             generation: 0,
             work_items: Default::default(),
@@ -248,10 +262,24 @@ impl App {
         out
     }
 
-    pub fn on_response(&mut self, generation: u64, response: Response) -> Vec<Effect> {
-        self.pending = self.pending.saturating_sub(1);
+    pub fn on_response(
+        &mut self,
+        generation: u64,
+        source: Source,
+        response: Response,
+    ) -> Vec<Effect> {
+        if source == Source::Live {
+            self.pending = self.pending.saturating_sub(1);
+        }
         if generation != self.generation {
             return Vec::new();
+        }
+        match source {
+            Source::Cache { fetched_at } => {
+                self.cached_at = Some(self.cached_at.map_or(fetched_at, |at| at.min(fetched_at)))
+            }
+            Source::Live if self.online && self.pending == 0 => self.cached_at = None,
+            Source::Live => {}
         }
         let context = &self.context;
         let effects = match response {
@@ -517,6 +545,7 @@ mod tests {
         let (mut app, _) = App::new(vec!["org-a".into()], None, None);
         app.on_response(
             0,
+            Source::Live,
             Response::Projects(Ok(vec![
                 project("Alpha"),
                 project("Beta"),
@@ -562,7 +591,7 @@ mod tests {
     fn errors_land_in_status_line() {
         let mut app = app_with_project();
         let pending = app.pending;
-        app.on_response(0, Response::Me(Err(anyhow::anyhow!("boom"))));
+        app.on_response(0, Source::Live, Response::Me(Err(anyhow::anyhow!("boom"))));
         assert_eq!(app.status, "error: boom");
         assert_eq!(app.pending, pending - 1);
     }
@@ -572,7 +601,11 @@ mod tests {
         let mut app = app_with_project();
         press(&mut app, ":org org-b\n");
         assert_eq!(app.generation, 1);
-        app.on_response(0, Response::Projects(Ok(vec![project("Stale")])));
+        app.on_response(
+            0,
+            Source::Live,
+            Response::Projects(Ok(vec![project("Stale")])),
+        );
         assert!(app.projects.is_empty());
     }
 
@@ -609,5 +642,34 @@ mod tests {
         let purpose = EditPurpose::WorkItems(work_items::Edit::Comment { id: 1 });
         assert!(app.on_edited(purpose, None).is_empty());
         assert!(app.status.starts_with("edit cancelled"));
+    }
+
+    #[test]
+    fn only_live_responses_finish_a_request() {
+        let mut app = app_with_project();
+        let pending = app.pending;
+        app.on_response(
+            0,
+            Source::Cache { fetched_at: 100 },
+            Response::Me(Err(anyhow::anyhow!("x"))),
+        );
+        assert_eq!(app.pending, pending);
+        assert_eq!(app.cached_at, Some(100));
+        app.on_response(0, Source::Live, Response::Me(Err(anyhow::anyhow!("x"))));
+        assert_eq!(app.pending, pending - 1);
+    }
+
+    #[test]
+    fn cached_at_clears_once_everything_is_live() {
+        let mut app = app_with_project();
+        app.pending = 1;
+        app.on_response(
+            0,
+            Source::Cache { fetched_at: 100 },
+            Response::Projects(Ok(vec![])),
+        );
+        assert_eq!(app.cached_at, Some(100));
+        app.on_response(0, Source::Live, Response::Projects(Ok(vec![])));
+        assert_eq!(app.cached_at, None);
     }
 }

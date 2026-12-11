@@ -1,6 +1,9 @@
 mod api;
 mod app;
+mod cache;
+mod mcp;
 mod nav;
+mod sync;
 mod ui;
 mod views;
 
@@ -16,14 +19,24 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use api::Client;
-use app::{App, Effect, Request, Response};
+use app::{App, Effect, Request, Response, Source};
 use views::{board, pull_requests, work_items};
 
 const FRAME: Duration = Duration::from_millis(80);
 
+const USAGE: &str = "usage: kz [sync | mcp]
+  kz        terminal UI
+  kz sync   prefetch work items, boards and pull requests into the cache
+  kz mcp    MCP server on stdio (claude mcp add kanbanzai -- kz mcp)";
+
 fn main() -> Result<()> {
+    let command = std::env::args().nth(1);
+    if matches!(command.as_deref(), Some("-h" | "--help" | "help")) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let client = Client::from_env()?;
-    let orgs = std::env::var("AZURE_DEVOPS_ORGS")
+    let orgs: Vec<String> = std::env::var("AZURE_DEVOPS_ORGS")
         .unwrap_or_default()
         .split([' ', ','])
         .filter(|org| !org.is_empty())
@@ -34,6 +47,13 @@ fn main() -> Result<()> {
             .ok()
             .filter(|value: &String| !value.is_empty())
     };
+
+    match command.as_deref() {
+        None => {}
+        Some("sync") => return sync::run(&client, &orgs, env("ADO_PROJECT"), env("ADO_TEAM")),
+        Some("mcp") => return mcp::run(&client, &orgs, env("ADO_PROJECT")),
+        Some(other) => bail!("unknown command {other:?}\n{USAGE}"),
+    }
 
     let terminal = ratatui::init();
     let result = run(terminal, client, orgs, env("ADO_PROJECT"), env("ADO_TEAM"));
@@ -48,7 +68,7 @@ fn run(
     project: Option<String>,
     team: Option<String>,
 ) -> Result<()> {
-    let (sender, receiver) = mpsc::channel::<(u64, Response)>();
+    let (sender, receiver) = mpsc::channel::<(u64, Source, Response)>();
     let (mut app, effects) = App::new(orgs, project, team);
     let mut queue = VecDeque::from(effects);
 
@@ -77,9 +97,10 @@ fn run(
                 Effect::Confirm { .. } | Effect::OpenWorkItem(_) | Effect::Status(_) => {}
             }
         }
-        for (generation, response) in receiver.try_iter() {
-            queue.extend(app.on_response(generation, response));
+        for (generation, source, response) in receiver.try_iter() {
+            queue.extend(app.on_response(generation, source, response));
         }
+        app.online = client.online();
         if !queue.is_empty() {
             continue;
         }
@@ -96,24 +117,39 @@ fn run(
     }
 }
 
-fn spawn(client: &Client, sender: &Sender<(u64, Response)>, generation: u64, request: Request) {
+/// Stale-while-revalidate: answer from the cache first (only if every read of the
+/// request is cached), then from ADO.
+fn spawn(
+    client: &Client,
+    sender: &Sender<(u64, Source, Response)>,
+    generation: u64,
+    request: Request,
+) {
     let client = client.clone();
     let sender = sender.clone();
     thread::spawn(move || {
-        let response = match request {
-            Request::Me { org } => Response::Me(client.me(&org)),
-            Request::Projects { org } => Response::Projects(client.projects(&org)),
-            Request::WorkItems(request) => {
-                Response::WorkItems(work_items::execute(&client, request))
-            }
-            Request::Board(request) => Response::Board(board::execute(&client, request)),
-            Request::PullRequests(request) => {
-                Response::PullRequests(pull_requests::execute(&client, request))
-            }
-        };
-        // The receiver only disappears when the app is quitting.
-        let _ = sender.send((generation, response));
+        let probe = client.cache_only();
+        let cached = execute(&probe, request.clone());
+        // Sends fail only when the receiver is gone, i.e. the app is quitting.
+        if probe.misses() == 0
+            && let Some(fetched_at) = probe.oldest_hit()
+        {
+            let _ = sender.send((generation, Source::Cache { fetched_at }, cached));
+        }
+        let _ = sender.send((generation, Source::Live, execute(&client, request)));
     });
+}
+
+pub fn execute(client: &Client, request: Request) -> Response {
+    match request {
+        Request::Me { org } => Response::Me(client.me(&org)),
+        Request::Projects { org } => Response::Projects(client.projects(&org)),
+        Request::WorkItems(request) => Response::WorkItems(work_items::execute(client, request)),
+        Request::Board(request) => Response::Board(board::execute(client, request)),
+        Request::PullRequests(request) => {
+            Response::PullRequests(pull_requests::execute(client, request))
+        }
+    }
 }
 
 /// Suspends the TUI and edits `text` in `$VISUAL`/`$EDITOR` (fallback `vi`).

@@ -73,7 +73,7 @@ pub fn execute(client: &Client, request: Request) -> Response {
         },
         Request::Move { scope, id, state } => Response::Moved {
             id,
-            result: client.update_work_item(&scope, id, &state_patch(&state)),
+            result: client.update_work_item(&scope, id, None, &state_patch(&state)),
         },
     }
 }

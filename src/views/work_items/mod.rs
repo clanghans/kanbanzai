@@ -158,7 +158,7 @@ pub fn execute(client: &Client, request: Request) -> Response {
             summary,
         } => Response::Saved(
             client
-                .update_work_item(&scope, id, &patch)
+                .update_work_item(&scope, id, None, &patch)
                 .map(|_| (id, summary)),
         ),
         Request::AssignToMe { scope, id } => Response::Saved(
@@ -166,7 +166,7 @@ pub fn execute(client: &Client, request: Request) -> Response {
                 .unique_name(&scope.org)
                 .and_then(|name| {
                     let patch = field_patch(&[("System.AssignedTo", json!(name))]);
-                    client.update_work_item(&scope, id, &patch)
+                    client.update_work_item(&scope, id, None, &patch)
                 })
                 .map(|_| (id, format!("#{id} assigned to you"))),
         ),
