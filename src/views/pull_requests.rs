@@ -12,7 +12,7 @@ use crate::api::pull_requests::{Detail, PullRequest};
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, EditPurpose, Effect};
 use crate::nav::ListNav;
-use crate::ui::{ACCENT, MUTED, SELECTED, popup, popup_block};
+use crate::ui::{ACCENT, MUTED, SELECTED, panel, popup, popup_block};
 
 const HALF_PAGE: u16 = 10;
 
@@ -535,13 +535,14 @@ impl State {
     }
 
     fn draw_list(&self, frame: &mut Frame, area: Rect, context: &Context) {
+        let block = panel(Line::from(" pull requests ").bold(), false);
         if !self.loaded {
             let text = if context.me.is_none() {
                 "waiting for identity…"
             } else {
                 "loading…"
             };
-            frame.render_widget(Paragraph::new(text).dim(), area);
+            frame.render_widget(Paragraph::new(text).dim().block(block.clone()), area);
             return;
         }
         let me = context.me.as_ref().map(|me| me.id.as_str()).unwrap_or("");
@@ -585,7 +586,7 @@ impl State {
             } else {
                 "no match"
             };
-            frame.render_widget(Paragraph::new(text).dim(), area);
+            frame.render_widget(Paragraph::new(text).dim().block(block.clone()), area);
             return;
         }
         let widths = [
@@ -604,6 +605,7 @@ impl State {
         ])
         .style(Style::new().fg(MUTED).add_modifier(Modifier::UNDERLINED));
         let table = Table::new(rows, widths)
+            .block(block)
             .header(header)
             .row_highlight_style(SELECTED);
         let mut state = TableState::default().with_selected(selected_row);
@@ -633,10 +635,13 @@ impl State {
 fn draw_detail(frame: &mut Frame, area: Rect, pane: &DetailPane) {
     let lines = detail_lines(&pane.pull_request, pane.detail.as_deref(), now());
     let paragraph = Paragraph::new(lines.clone())
-        .block(popup_block(format!(
-            " !{} {} ",
-            pane.pull_request.pull_request_id, pane.pull_request.repository.name
-        )))
+        .block(panel(
+            format!(
+                " !{} {} ",
+                pane.pull_request.pull_request_id, pane.pull_request.repository.name
+            ),
+            true,
+        ))
         .wrap(Wrap { trim: false });
     // Rows after wrapping, estimated by character width.
     let width = area.width.saturating_sub(2).max(1) as usize;

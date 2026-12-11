@@ -161,6 +161,14 @@ fn draw_project_picker(frame: &mut Frame, app: &App, selected: usize) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// Frame for a view's main pane. Accent border when it has focus.
+pub fn panel<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if focused { ACCENT } else { MUTED }))
+        .title(title)
+}
+
 pub fn popup_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
     Block::bordered()
         .border_type(BorderType::Rounded)

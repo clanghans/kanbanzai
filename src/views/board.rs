@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use serde_json::{Value, json};
 
 use crate::api::board::Iteration;
@@ -15,7 +15,7 @@ use crate::api::work_items::{LIST_FIELDS, State as WorkItemState, WorkItem, fiel
 use crate::api::{Client, Scope, encode};
 use crate::app::{self, Context, Effect};
 use crate::nav::ListNav;
-use crate::ui::{ACCENT, MUTED, SELECTED};
+use crate::ui::{ACCENT, MUTED, SELECTED, panel};
 
 /// Column order. `Removed` states never get a column.
 const CATEGORIES: [&str; 4] = ["Proposed", "InProgress", "Resolved", "Completed"];
@@ -525,10 +525,7 @@ impl State {
             cards.len(),
             if more_right { " ▶" } else { " " }
         );
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if selected { ACCENT } else { MUTED }))
-            .title(Span::raw(title).bold());
+        let block = panel(Span::raw(title).bold(), selected);
         let width = usize::from(area.width.saturating_sub(4));
         let items: Vec<ListItem> = cards
             .iter()

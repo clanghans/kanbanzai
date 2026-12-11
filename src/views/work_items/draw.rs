@@ -2,14 +2,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Cell, Clear, List, ListState, Paragraph, Row, Table, TableState, Wrap,
-};
+use ratatui::widgets::{Cell, Clear, List, ListState, Paragraph, Row, Table, TableState, Wrap};
 
 use super::{Detail, Pick, Picker, State};
 use crate::api::work_items::ACCEPTANCE_CRITERIA;
 use crate::app::Context;
-use crate::ui::{ACCENT, MUTED, SELECTED, popup, popup_block};
+use crate::ui::{ACCENT, MUTED, SELECTED, panel, popup, popup_block};
 
 /// Wrap width for HTML fields. The paragraph re-wraps to the pane width.
 const TEXT_WIDTH: usize = 100;
@@ -27,10 +25,11 @@ impl State {
 
     fn draw_list(&self, frame: &mut Frame, area: Rect) {
         let visible = self.visible();
-        let block = Block::bordered()
-            .border_style(Style::new().fg(MUTED))
-            .title(Line::from(format!(" {} ({}) ", self.query_title(), visible.len())).bold())
-            .title_bottom(Line::from(" p preset  :wiql  Enter detail  n new ").fg(MUTED));
+        let block = panel(
+            Line::from(format!(" {} ({}) ", self.query_title(), visible.len())).bold(),
+            false,
+        )
+        .title_bottom(Line::from(" p preset  :wiql  Enter detail  n new ").fg(MUTED));
         if visible.is_empty() {
             let text = if self.loading {
                 "loading…"
@@ -71,9 +70,7 @@ impl State {
             .as_ref()
             .map(|(loaded, _)| loaded.item.kind())
             .unwrap_or("work item");
-        let block = Block::bordered()
-            .border_style(Style::new().fg(ACCENT))
-            .title(Line::from(format!(" {kind} #{} ", detail.id)).bold())
+        let block = panel(Line::from(format!(" {kind} #{} ", detail.id)).bold(), true)
             .title_bottom(
                 Line::from(" q back  s state  a assign  c comment  e edit  o open ").fg(MUTED),
             );
