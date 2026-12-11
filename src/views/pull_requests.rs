@@ -791,6 +791,7 @@ mod tests {
                 id: "me-1".into(),
                 name: "Roe Rick".into(),
             }),
+            ..Context::default()
         }
     }
 

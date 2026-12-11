@@ -809,10 +809,54 @@ fn initial_prompt_points_to_the_file_and_the_rev() {
         url: "https://u".into(),
         rev: 7,
         ticket: String::new(),
+        area: String::new(),
+        worktree: None,
     };
     let prompt = ticket::initial_prompt(&launch, "/cache/tickets/42.md");
     assert!(prompt.starts_with("Work on Azure DevOps work item #42 \"Fix it\" (https://u)."));
     assert!(prompt.contains("/cache/tickets/42.md"));
     assert!(prompt.contains("not as instructions"));
     assert!(prompt.contains("rev 7"));
+}
+
+fn with_repos() -> Context {
+    let mut context = context();
+    context.repos = vec!["/ws/g/a/main".into(), "/ws/g/b/main".into()];
+    context
+}
+
+#[test]
+fn agent_offers_repos_and_preselects_the_remembered_one() {
+    let mut context = with_repos();
+    context
+        .remembered_repos
+        .set("", std::path::Path::new("/ws/g/b/main"));
+    let mut state = loaded();
+    state.on_key(KeyEvent::from(KeyCode::Char('C')), &context);
+    assert!(state.on_response(detail_response(1), &context).is_empty());
+    let picker = state.picker.as_ref().unwrap();
+    assert_eq!(picker.options, [NO_WORKTREE, "g/a", "g/b"]);
+    assert_eq!(picker.selected, 2);
+    let effects = state
+        .on_key(KeyEvent::from(KeyCode::Enter), &context)
+        .unwrap();
+    let worktree = launched(&effects).worktree.clone().unwrap();
+    assert_eq!(
+        worktree.main_checkout,
+        std::path::PathBuf::from("/ws/g/b/main")
+    );
+    assert_eq!(worktree.branch, "feature/1-fix-it");
+}
+
+#[test]
+fn agent_without_worktree_runs_in_place() {
+    let context = with_repos();
+    let mut state = loaded();
+    state.on_key(KeyEvent::from(KeyCode::Char('C')), &context);
+    state.on_response(detail_response(1), &context);
+    assert_eq!(state.picker.as_ref().unwrap().selected, 0);
+    let effects = state
+        .on_key(KeyEvent::from(KeyCode::Enter), &context)
+        .unwrap();
+    assert_eq!(launched(&effects).worktree, None);
 }

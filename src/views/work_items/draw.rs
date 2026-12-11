@@ -190,8 +190,16 @@ fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
     let title = match picker.purpose {
         Pick::State { id } => format!(" state of #{id} "),
         Pick::NewItemType => " new work item ".to_string(),
+        Pick::Repo { id } => format!(" worktree for #{id} "),
     };
-    let popup_area = popup(area, 36, picker.options.len() as u16 + 2);
+    let widest = picker
+        .options
+        .iter()
+        .map(|option| option.chars().count())
+        .max();
+    let width = (widest.unwrap_or(0) as u16 + 6).clamp(36, area.width);
+    let height = (picker.options.len() as u16 + 2).min(area.height);
+    let popup_area = popup(area, width, height);
     frame.render_widget(Clear, popup_area);
     let list = List::new(picker.options.iter().map(String::as_str))
         .block(popup_block(title))

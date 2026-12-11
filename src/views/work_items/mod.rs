@@ -1,11 +1,14 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 
 use crate::api::work_items::{Comment, WorkItem, WorkItemDetail, content_patch, field_patch, wiql};
 use crate::api::{Client, Scope};
-use crate::app::{self, Context, EditPurpose, Effect};
+use crate::app::{self, Context, EditPurpose, Effect, Worktree};
 use crate::nav::ListNav;
+use crate::workspace;
 use draw::detail_lines;
 
 /// Title and where clause, cycled with `p`. `kz sync` prefetches them.
@@ -64,9 +67,17 @@ struct Picker {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Pick {
-    State { id: u32 },
+    State {
+        id: u32,
+    },
     NewItemType,
+    /// Repo for the agent's ticket worktree. Option 0 is "no worktree".
+    Repo {
+        id: u32,
+    },
 }
+
+const NO_WORKTREE: &str = "current directory (no worktree)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
@@ -334,6 +345,15 @@ impl State {
                     return Vec::new();
                 };
                 return match picker.purpose {
+                    Pick::Repo { id } => {
+                        let repo = picker
+                            .selected
+                            .checked_sub(1)
+                            .and_then(|index| context.repos.get(index));
+                        self.agent_confirm(id, repo.cloned(), context)
+                            .into_iter()
+                            .collect()
+                    }
                     Pick::NewItemType => vec![Effect::Edit {
                         text: String::new(),
                         purpose: EditPurpose::WorkItems(Edit::Create { kind: choice }),
@@ -456,8 +476,8 @@ impl State {
     /// Shows the item's detail (so the ticket can be reviewed), then asks before
     /// launching the agent command. Also used by the board's `C`.
     pub fn start_agent(&mut self, id: u32, context: &Context) -> Vec<Effect> {
-        if let Some(confirm) = self.agent_confirm(id, context) {
-            return vec![confirm];
+        if let Some(effects) = self.agent_next(id, context) {
+            return effects;
         }
         let effects = self.open(id, context);
         if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id) {
@@ -466,16 +486,58 @@ impl State {
         effects
     }
 
-    /// `None` until the item's detail is open and loaded.
-    fn agent_confirm(&self, id: u32, context: &Context) -> Option<Effect> {
-        let (detail, comments) = self.detail.as_ref()?.loaded.as_ref()?;
-        if detail.item.id != id {
-            return None;
+    fn loaded_detail(&self, id: u32) -> Option<&(WorkItemDetail, Vec<Comment>)> {
+        self.detail
+            .as_ref()?
+            .loaded
+            .as_ref()
+            .filter(|(detail, _)| detail.item.id == id)
+    }
+
+    /// Next step once the detail has loaded: the repo picker if the workspace has
+    /// repos, else the confirmation. `None` until the detail is open and loaded.
+    fn agent_next(&mut self, id: u32, context: &Context) -> Option<Vec<Effect>> {
+        let (detail, _) = self.loaded_detail(id)?;
+        if context.repos.is_empty() {
+            return Some(self.agent_confirm(id, None, context).into_iter().collect());
         }
+        let remembered = context
+            .remembered_repos
+            .get(detail.item.text("System.AreaPath"));
+        let selected = remembered
+            .and_then(|repo| context.repos.iter().position(|known| known == repo))
+            .map_or(0, |index| index + 1);
+        let options = std::iter::once(NO_WORKTREE.to_string())
+            .chain(context.repos.iter().map(|repo| workspace::display(repo)))
+            .collect();
+        self.picker = Some(Picker {
+            purpose: Pick::Repo { id },
+            options,
+            selected,
+        });
+        Some(Vec::new())
+    }
+
+    fn agent_confirm(&self, id: u32, repo: Option<PathBuf>, context: &Context) -> Option<Effect> {
+        let (detail, comments) = self.loaded_detail(id)?;
         let url = context.scope()?.web(&format!("_workitems/edit/{id}"));
+        let worktree = repo.map(|main_checkout| Worktree {
+            main_checkout,
+            branch: workspace::branch_name(id, detail.item.title()),
+        });
+        let prompt = match &worktree {
+            Some(worktree) => format!(
+                "start agent for #{id} in {} on {}?",
+                workspace::display(&worktree.main_checkout),
+                worktree.branch
+            ),
+            None => format!("start agent session for #{id} with the ticket shown above?"),
+        };
         Some(Effect::Confirm {
-            prompt: format!("start agent session for #{id} with the ticket shown above?"),
-            then: vec![Effect::LaunchAgent(ticket::launch(detail, comments, url))],
+            prompt,
+            then: vec![Effect::LaunchAgent(ticket::launch(
+                detail, comments, url, worktree,
+            ))],
         })
     }
 
@@ -532,7 +594,7 @@ impl State {
                             return self.content_edit(id).into_iter().collect();
                         }
                         if std::mem::take(&mut detail.agent_when_loaded) {
-                            return self.agent_confirm(id, context).into_iter().collect();
+                            return self.agent_next(id, context).unwrap_or_default();
                         }
                         Vec::new()
                     }

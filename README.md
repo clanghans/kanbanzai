@@ -50,6 +50,10 @@ export KZ_AGENT_COMMAND='tmux new-window -c "$PWD" -n "kz-$KZ_ID" claude --permi
 export KZ_AGENT_COMMAND='codex "$(cat "$KZ_PROMPT_FILE")"'
 ```
 
+### Ticket worktrees
+
+Before the confirmation, kz lists the main checkouts in your workspace (`$KZ_WORKSPACE`, default `~/ws`, layout `<group>/<repo>/main`). Pick one and kz creates the worktree `<group>/<repo>/feature/<id>-<slug>` from its current HEAD, or reuses it if it exists, then runs the agent command there (`$PWD` and `$KZ_WORKTREE` point to it). The choice is remembered per area path in `$XDG_CONFIG_HOME/kanbanzai/repos.tsv` and preselected next time. Pick "current directory" to skip the worktree.
+
 Ticket text is written by other people and reaches the agent as data. The snapshot and prompt say so, but an agent that runs without permission prompts can still be misled by a crafted ticket. Plan mode is the default for that reason. Ticket fields are never pasted into the command string, so they cannot inject shell code. Use them only as quoted variables.
 
 ## Offline and sync

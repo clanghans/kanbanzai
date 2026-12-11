@@ -1,7 +1,7 @@
 //! Ticket snapshot and initial prompt for an agent session started with `C`.
 
 use crate::api::work_items::{Comment, WorkItemDetail};
-use crate::app::AgentLaunch;
+use crate::app::{AgentLaunch, Worktree};
 
 use super::draw::{render, short_date, short_name, unescape};
 
@@ -10,7 +10,12 @@ const CHILD: &str = "System.LinkTypes.Hierarchy-Forward";
 /// Older comments rarely matter for the task and only cost context.
 const MAX_COMMENTS: usize = 10;
 
-pub(super) fn launch(detail: &WorkItemDetail, comments: &[Comment], url: String) -> AgentLaunch {
+pub(super) fn launch(
+    detail: &WorkItemDetail,
+    comments: &[Comment],
+    url: String,
+    worktree: Option<Worktree>,
+) -> AgentLaunch {
     let item = &detail.item;
     AgentLaunch {
         id: item.id,
@@ -18,6 +23,8 @@ pub(super) fn launch(detail: &WorkItemDetail, comments: &[Comment], url: String)
         rev: item.rev,
         ticket: ticket_markdown(detail, comments, &url),
         url,
+        area: item.text("System.AreaPath").to_string(),
+        worktree,
     }
 }
 

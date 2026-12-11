@@ -7,6 +7,7 @@ mod settings;
 mod sync;
 mod ui;
 mod views;
+mod workspace;
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -71,6 +72,10 @@ fn run(
 ) -> Result<()> {
     let (sender, receiver) = mpsc::channel::<(u64, Source, Response)>();
     let (mut app, effects) = App::new(orgs, project, team, settings::Teams::load());
+    app.context.repos = workspace::root()
+        .map(|root| workspace::main_checkouts(&root))
+        .unwrap_or_default();
+    app.context.remembered_repos = settings::Repos::load();
     let mut queue = VecDeque::from(effects);
 
     loop {
@@ -95,6 +100,11 @@ fn run(
                         Ok(status) => status,
                         Err(error) => format!("error: {error:#}"),
                     };
+                }
+                Effect::SaveRepos(repos) => {
+                    if let Err(error) = repos.save() {
+                        app.status = format!("error: repo not remembered: {error:#}");
+                    }
                 }
                 Effect::SaveTeams(teams) => {
                     if let Err(error) = teams.save() {
@@ -221,11 +231,19 @@ fn launch_agent(terminal: &mut DefaultTerminal, launch: &app::AgentLaunch) -> Re
         std::env::var("KZ_AGENT_COMMAND").ok(),
         std::env::var_os("TMUX").is_some(),
     );
+    let directory = match &launch.worktree {
+        Some(worktree) => workspace::ensure_worktree(&worktree.main_checkout, &worktree.branch)?,
+        None => std::env::current_dir()?,
+    };
 
     ratatui::restore();
     let status = Command::new("sh")
         .arg("-c")
         .arg(&command)
+        .current_dir(&directory)
+        // `$PWD` in the command (e.g. `tmux new-window -c "$PWD"`) must be the worktree.
+        .env("PWD", &directory)
+        .env("KZ_WORKTREE", &directory)
         .env("KZ_ID", launch.id.to_string())
         .env("KZ_TITLE", &launch.title)
         .env("KZ_URL", &launch.url)
@@ -240,8 +258,9 @@ fn launch_agent(terminal: &mut DefaultTerminal, launch: &app::AgentLaunch) -> Re
         bail!("agent command exited with {status}");
     }
     Ok(format!(
-        "agent session for #{} started, ticket in {path}",
-        launch.id
+        "agent session for #{} started in {}",
+        launch.id,
+        directory.display()
     ))
 }
 

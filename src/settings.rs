@@ -1,8 +1,8 @@
-//! Remembered board team per org and project, in `$XDG_CONFIG_HOME/kanbanzai/teams.tsv`
-//! (one `org<TAB>project<TAB>team` line each).
+//! Remembered choices in `$XDG_CONFIG_HOME/kanbanzai/`, one tab separated line each:
+//! `teams.tsv` (`org project team`) and `repos.tsv` (`area-path repo-dir`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -38,29 +38,73 @@ impl Teams {
             .collect()
     }
 
-    /// A missing or unreadable file means nothing is remembered yet.
     pub fn load() -> Self {
-        path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| Self::parse(&text))
-            .unwrap_or_default()
+        Self::parse(&read("teams.tsv"))
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = path().context("neither XDG_CONFIG_HOME nor HOME is set")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, self.render()).with_context(|| format!("writing {}", path.display()))
+        write("teams.tsv", &self.render())
     }
 }
 
-fn path() -> Option<PathBuf> {
+/// Main checkout to create ticket worktrees in, per work item area path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Repos(BTreeMap<String, PathBuf>);
+
+impl Repos {
+    pub fn get(&self, area: &str) -> Option<&PathBuf> {
+        self.0.get(area)
+    }
+
+    pub fn set(&mut self, area: &str, repo: &Path) {
+        self.0.insert(area.to_string(), repo.to_path_buf());
+    }
+
+    fn parse(text: &str) -> Self {
+        let entries = text.lines().filter_map(|line| {
+            let (area, repo) = line.split_once('\t')?;
+            Some((area.to_string(), PathBuf::from(repo.trim_end())))
+        });
+        Self(entries.collect())
+    }
+
+    fn render(&self) -> String {
+        self.0
+            .iter()
+            .map(|(area, repo)| format!("{area}\t{}\n", repo.display()))
+            .collect()
+    }
+
+    pub fn load() -> Self {
+        Self::parse(&read("repos.tsv"))
+    }
+
+    pub fn save(&self) -> Result<()> {
+        write("repos.tsv", &self.render())
+    }
+}
+
+/// A missing or unreadable file means nothing is remembered yet.
+fn read(file: &str) -> String {
+    path(file)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
+fn write(file: &str, text: &str) -> Result<()> {
+    let path = path(file).context("neither XDG_CONFIG_HOME nor HOME is set")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+fn path(file: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("kanbanzai").join("teams.tsv"))
+    Some(base.join("kanbanzai").join(file))
 }
 
 #[cfg(test)]
@@ -94,5 +138,17 @@ mod tests {
         teams.set("org", "P", "A");
         teams.set("org", "P", "B");
         assert_eq!(teams.get("org", "P").as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn repos_roundtrip_area_paths_with_backslashes() {
+        let mut repos = Repos::default();
+        repos.set("Project\\INFRA", Path::new("/ws/group/repo/main"));
+        let parsed = Repos::parse(&repos.render());
+        assert_eq!(parsed, repos);
+        assert_eq!(
+            parsed.get("Project\\INFRA"),
+            Some(&PathBuf::from("/ws/group/repo/main"))
+        );
     }
 }

@@ -1,7 +1,9 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::api::{Me, Project, Scope};
-use crate::settings::Teams;
+use std::path::PathBuf;
+
+use crate::settings::{Repos, Teams};
 use crate::views::{board, pull_requests, work_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,10 @@ pub struct Context {
     /// Board team. `None` lets the board view pick one.
     pub team: Option<String>,
     pub me: Option<Me>,
+    /// Main checkouts in the workspace, offered for ticket worktrees.
+    pub repos: Vec<PathBuf>,
+    /// Repo chosen last per area path, preselected in the repo picker.
+    pub remembered_repos: Repos,
 }
 
 impl Context {
@@ -98,6 +104,7 @@ pub enum Effect {
     SetTeam(String),
     /// Persist the remembered teams (`main` writes the settings file).
     SaveTeams(Teams),
+    SaveRepos(Repos),
 }
 
 /// A work item handed to an agent session.
@@ -109,6 +116,16 @@ pub struct AgentLaunch {
     pub rev: u32,
     /// Markdown snapshot of the ticket, written to a file for the agent.
     pub ticket: String,
+    pub area: String,
+    /// `None` runs the agent in kz's current directory.
+    pub worktree: Option<Worktree>,
+}
+
+/// Branch to check out next to a main checkout (`<repo>/<branch>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Worktree {
+    pub main_checkout: PathBuf,
+    pub branch: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,6 +245,7 @@ impl App {
                 project,
                 team,
                 me: None,
+                ..Context::default()
             },
             projects: Vec::new(),
             status: String::new(),
@@ -338,7 +356,17 @@ impl App {
                 | Effect::Open(_)
                 | Effect::Yank(_)
                 | Effect::SaveTeams(_)
-                | Effect::LaunchAgent(_) => out.push(effect),
+                | Effect::SaveRepos(_) => out.push(effect),
+                Effect::LaunchAgent(launch) => {
+                    if let Some(worktree) = &launch.worktree {
+                        let repos = &mut self.context.remembered_repos;
+                        if repos.get(&launch.area) != Some(&worktree.main_checkout) {
+                            repos.set(&launch.area, &worktree.main_checkout);
+                            out.push(Effect::SaveRepos(repos.clone()));
+                        }
+                    }
+                    out.push(Effect::LaunchAgent(launch));
+                }
             }
         }
         out
@@ -839,5 +867,37 @@ mod tests {
                 ..
             }))
         )));
+    }
+
+    #[test]
+    fn launching_in_a_worktree_remembers_the_repo_per_area() {
+        let mut app = app_with_project();
+        let launch = AgentLaunch {
+            id: 1,
+            title: "t".into(),
+            url: "u".into(),
+            rev: 1,
+            ticket: String::new(),
+            area: "P\\INFRA".into(),
+            worktree: Some(Worktree {
+                main_checkout: "/ws/g/r/main".into(),
+                branch: "feature/1-t".into(),
+            }),
+        };
+        let effects = app.route(vec![Effect::LaunchAgent(launch.clone())]);
+        let mut repos = Repos::default();
+        repos.set("P\\INFRA", std::path::Path::new("/ws/g/r/main"));
+        assert_eq!(
+            effects,
+            [
+                Effect::SaveRepos(repos),
+                Effect::LaunchAgent(launch.clone())
+            ]
+        );
+        // Same choice again: nothing new to save.
+        assert_eq!(
+            app.route(vec![Effect::LaunchAgent(launch.clone())]),
+            [Effect::LaunchAgent(launch)]
+        );
     }
 }
