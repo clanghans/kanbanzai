@@ -25,8 +25,11 @@ kz
 | `Enter`, `q`/`Esc` | open detail, back |
 | `r` | refresh |
 | `o`, `y` | open in browser, copy URL |
-| `:org`, `:project`, `:team` | switch context |
+| `:org`, `:project` | switch organization, project |
+| `t` (board), `:team [name]` | choose the board team |
 | `q`, `Ctrl-c` | quit |
+
+The board never guesses your team. The first time you open it, it asks, then remembers the choice per org and project in `$XDG_CONFIG_HOME/kanbanzai/teams.tsv`. `ADO_TEAM` overrides it.
 
 Every write (state change, vote, comment) asks for `y` confirmation first. Long text opens in `$VISUAL`/`$EDITOR`.
 
@@ -55,6 +58,7 @@ Description=Prefetch Azure DevOps data for kanbanzai
 [Service]
 Type=oneshot
 EnvironmentFile=%h/.config/kanbanzai/env
+# Adjust if CARGO_HOME is not ~/.cargo
 ExecStart=%h/.cargo/bin/kz sync
 ```
 
@@ -76,6 +80,18 @@ systemctl --user daemon-reload
 systemctl --user enable --now kz-sync.timer
 journalctl --user -u kz-sync.service    # last summaries
 ```
+
+## MCP server
+
+`kz mcp` serves the same data to MCP clients over stdio:
+
+```bash
+claude mcp add kanbanzai -s user -e ADO_PROJECT=MyProject -- kz mcp
+```
+
+Read tools (`search_work_items`, `run_wiql`, `get_work_item`, `sprint_board`, `list_pull_requests`, `get_pull_request`, `whoami`, `cache_status`) answer live and fall back to the cache offline. Every result says `source: live` or `source: cache` with its age.
+
+Write tools (`set_work_item_state`, `assign_work_item`, `update_work_item`, `comment_work_item`, `create_work_item`, `vote_pull_request`, `comment_pull_request`) need a connection. Work item updates require the `expected_rev` from a previous read and ADO rejects them if the item changed since. PR votes require the `expected_version` (content hash) from `get_pull_request`. `sprint_board` uses `ADO_TEAM` or the team chosen in the TUI, otherwise it lists your teams and asks.
 
 ## Development
 
