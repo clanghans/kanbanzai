@@ -2,6 +2,10 @@ pub mod board;
 pub mod pull_requests;
 pub mod work_items;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use serde::Deserialize;
@@ -10,10 +14,28 @@ use serde::de::DeserializeOwned;
 pub const BASE: &str = "https://dev.azure.com";
 pub const API_VERSION: &str = "7.1";
 
+use crate::cache::{self, Cache};
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::blocking::Client,
     pat: String,
+    cache: Arc<Cache>,
+    mode: Mode,
+    /// Shared by all clones: did the last live request reach ADO?
+    online: Arc<AtomicBool>,
+    /// Per `cache_only()` probe: reads that were not cached (and writes, which never are).
+    misses: Arc<AtomicUsize>,
+    /// Per probe: `fetched_at` of the oldest cached response served.
+    oldest_hit: Arc<AtomicI64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Talk to ADO, store successful reads.
+    Live,
+    /// Serve reads from the cache only, never touch the network.
+    CacheOnly,
 }
 
 /// Organization + project every project-level endpoint lives under.
@@ -100,35 +122,110 @@ impl Client {
         let pat = std::env::var("AZURE_DEVOPS_EXT_PAT").context(
             "AZURE_DEVOPS_EXT_PAT is not set (needs a PAT with work item + code scopes)",
         )?;
+        let cache = Cache::open(&Cache::default_path()?)?;
+        Self::new(pat, cache)
+    }
+
+    pub fn new(pat: String, cache: Cache) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .user_agent(concat!("kanbanzai/", env!("CARGO_PKG_VERSION")))
             // An invalid PAT gets a 302 to the sign-in page. Following it would
             // turn an auth error into a confusing JSON decode error.
             .redirect(reqwest::redirect::Policy::none())
+            // Short connect timeout so going offline is noticed quickly.
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { http, pat })
+        Ok(Self {
+            http,
+            pat,
+            cache: Arc::new(cache),
+            mode: Mode::Live,
+            online: Arc::new(AtomicBool::new(true)),
+            misses: Arc::new(AtomicUsize::new(0)),
+            oldest_hit: Arc::new(AtomicI64::new(i64::MAX)),
+        })
+    }
+
+    /// A probe that answers reads from the cache only. Check `misses()` afterwards:
+    /// zero means the whole operation was served from the cache.
+    pub fn cache_only(&self) -> Client {
+        Client {
+            mode: Mode::CacheOnly,
+            misses: Arc::new(AtomicUsize::new(0)),
+            oldest_hit: Arc::new(AtomicI64::new(i64::MAX)),
+            ..self.clone()
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn misses(&self) -> usize {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// `fetched_at` (unix seconds) of the oldest cached response this probe served.
+    pub fn oldest_hit(&self) -> Option<i64> {
+        Some(self.oldest_hit.load(Ordering::Relaxed)).filter(|at| *at != i64::MAX)
+    }
+
+    pub fn online(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
+    }
+
+    pub fn cache(&self) -> &Cache {
+        &self.cache
     }
 
     pub fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        self.send(Method::GET, url, None, "application/json")
+        self.send(Method::GET, url, None, "application/json", Access::Read)
+    }
+
+    /// Read-only POST (WIQL, workitemsbatch). Cached like a GET.
+    pub fn query<T: DeserializeOwned>(&self, url: &str, body: &serde_json::Value) -> Result<T> {
+        self.send(
+            Method::POST,
+            url,
+            Some(body),
+            "application/json",
+            Access::Read,
+        )
     }
 
     pub fn post<T: DeserializeOwned>(&self, url: &str, body: &serde_json::Value) -> Result<T> {
-        self.send(Method::POST, url, Some(body), "application/json")
+        self.send(
+            Method::POST,
+            url,
+            Some(body),
+            "application/json",
+            Access::Write,
+        )
     }
 
     pub fn put<T: DeserializeOwned>(&self, url: &str, body: &serde_json::Value) -> Result<T> {
-        self.send(Method::PUT, url, Some(body), "application/json")
-    }
-
-    /// JSON Patch, used by work item create/update.
-    pub fn patch<T: DeserializeOwned>(&self, url: &str, body: &serde_json::Value) -> Result<T> {
         self.send(
-            Method::PATCH,
+            Method::PUT,
             url,
             Some(body),
-            "application/json-patch+json",
+            "application/json",
+            Access::Write,
         )
+    }
+
+    /// JSON Patch, used by work item update.
+    pub fn patch<T: DeserializeOwned>(&self, url: &str, body: &serde_json::Value) -> Result<T> {
+        self.send(Method::PATCH, url, Some(body), JSON_PATCH, Access::Write)
+    }
+
+    /// JSON Patch sent with POST, used by work item create.
+    pub fn post_patch<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        self.send(Method::POST, url, Some(body), JSON_PATCH, Access::Write)
     }
 
     fn send<T: DeserializeOwned>(
@@ -137,7 +234,12 @@ impl Client {
         url: &str,
         body: Option<&serde_json::Value>,
         content_type: &str,
+        access: Access,
     ) -> Result<T> {
+        let key = cache_key(&method, url, body);
+        if self.mode == Mode::CacheOnly {
+            return self.read_cache(access, &key);
+        }
         let mut request = self
             .http
             .request(method.clone(), url)
@@ -147,7 +249,15 @@ impl Client {
                 .header(reqwest::header::CONTENT_TYPE, content_type)
                 .body(body.to_string());
         }
-        let response = request.send().with_context(|| format!("{method} {url}"))?;
+        let response = match request.send() {
+            Ok(response) => response,
+            Err(error) if error.is_connect() || error.is_timeout() => {
+                self.online.store(false, Ordering::Relaxed);
+                bail!("offline: {method} {url}: {error}");
+            }
+            Err(error) => return Err(error).with_context(|| format!("{method} {url}")),
+        };
+        self.online.store(true, Ordering::Relaxed);
         let status = response.status();
         // ADO signals a rejected PAT with 302, 203 (HTML sign-in page) or 401.
         if status.is_redirection()
@@ -160,7 +270,27 @@ impl Client {
             let body = response.text().unwrap_or_default();
             bail!("{status}: {}", error_message(&body));
         }
-        response.json().with_context(|| format!("decoding {url}"))
+        let text = response.text().with_context(|| format!("reading {url}"))?;
+        let value = serde_json::from_str(&text).with_context(|| format!("decoding {url}"))?;
+        if access == Access::Read {
+            // A failing cache write must not fail a successful request.
+            let _ = self.cache.put(&key, &text);
+        }
+        Ok(value)
+    }
+
+    fn read_cache<T: DeserializeOwned>(&self, access: Access, key: &str) -> Result<T> {
+        let cached = match access {
+            Access::Read => self.cache.get(key)?,
+            Access::Write => None,
+        };
+        let Some(cached) = cached else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            bail!("not cached");
+        };
+        self.oldest_hit
+            .fetch_min(cached.fetched_at, Ordering::Relaxed);
+        serde_json::from_str(&cached.body).context("decoding cached response")
     }
 
     pub fn me(&self, org: &str) -> Result<Me> {
@@ -177,6 +307,27 @@ impl Client {
         projects.sort_by_key(|project| project.name.to_lowercase());
         Ok(projects)
     }
+}
+
+const JSON_PATCH: &str = "application/json-patch+json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+/// The org is part of the URL. The PAT is not part of the key: one cache per user.
+pub fn cache_key(method: &Method, url: &str, body: Option<&serde_json::Value>) -> String {
+    match body {
+        Some(body) => format!("{method} {url}\n{body}"),
+        None => format!("{method} {url}"),
+    }
+}
+
+/// Seconds since `fetched_at`, for "cached 5m ago" labels.
+pub fn age(fetched_at: i64) -> i64 {
+    (cache::now() - fetched_at).max(0)
 }
 
 /// ADO errors are `{"message": "...", ...}`; fall back to the raw body.
@@ -232,6 +383,65 @@ mod tests {
         assert_eq!(
             scope.web("_workitems/edit/1"),
             "https://dev.azure.com/acme/My%20Project/_workitems/edit/1"
+        );
+    }
+
+    fn offline_client() -> Client {
+        Client::new("pat".into(), Cache::in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cache_only_serves_cached_reads_and_counts_misses() {
+        let client = offline_client();
+        client
+            .cache()
+            .put("GET https://example.test/a", r#"{"value": 1}"#)
+            .unwrap();
+        let probe = client.cache_only();
+        let hit: serde_json::Value = probe.get("https://example.test/a").unwrap();
+        assert_eq!(hit["value"], 1);
+        assert_eq!(probe.misses(), 0);
+        assert!(probe.oldest_hit().is_some());
+
+        assert!(
+            probe
+                .get::<serde_json::Value>("https://example.test/b")
+                .is_err()
+        );
+        assert_eq!(probe.misses(), 1);
+        // A fresh probe starts clean, the original client is still live.
+        assert_eq!(client.cache_only().misses(), 0);
+        assert_eq!(client.mode(), Mode::Live);
+    }
+
+    #[test]
+    fn cache_only_never_serves_writes() {
+        let client = offline_client();
+        let body = serde_json::json!({"x": 1});
+        let key = cache_key(&Method::POST, "https://example.test/w", Some(&body));
+        client.cache().put(&key, "{}").unwrap();
+        let probe = client.cache_only();
+        assert!(
+            probe
+                .post::<serde_json::Value>("https://example.test/w", &body)
+                .is_err()
+        );
+        assert_eq!(probe.misses(), 1);
+        // The same request as a read-only query is served.
+        assert!(
+            probe
+                .query::<serde_json::Value>("https://example.test/w", &body)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn cache_key_includes_body() {
+        let body = serde_json::json!({"ids": [1]});
+        assert_eq!(cache_key(&Method::GET, "u", None), "GET u");
+        assert_eq!(
+            cache_key(&Method::POST, "u", Some(&body)),
+            "POST u\n{\"ids\":[1]}"
         );
     }
 

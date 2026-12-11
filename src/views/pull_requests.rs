@@ -445,13 +445,30 @@ impl State {
         }]
     }
 
+    /// Every fetch may answer twice, from the cache and then live. A repeated answer
+    /// keeps the selected row and the open detail with its scroll.
     pub fn on_response(&mut self, response: Response, context: &Context) -> Vec<Effect> {
         match response {
             Response::List(Ok(mut rows)) => {
+                let key = |(section, pull_request): &(Section, PullRequest)| {
+                    (*section, pull_request.pull_request_id)
+                };
+                let selected = self
+                    .visible()
+                    .get(self.nav.selected)
+                    .map(|index| key(&self.rows[*index]));
                 rows.sort_by_key(|(section, _)| *section == Section::Mine);
                 self.rows = rows;
                 self.loaded = true;
-                self.nav.clamp(self.visible().len());
+                let visible = self.visible();
+                if let Some(position) = selected.and_then(|selected| {
+                    visible
+                        .iter()
+                        .position(|index| key(&self.rows[*index]) == selected)
+                }) {
+                    self.nav.selected = position;
+                }
+                self.nav.clamp(visible.len());
                 Vec::new()
             }
             Response::Detail(id, Ok(detail)) => {
@@ -489,12 +506,12 @@ impl State {
             }
             Response::List(Err(error)) => {
                 self.loaded = true;
-                vec![Effect::Status(format!("error: {error:#}"))]
+                vec![Effect::Status(app::error_status(&error))]
             }
-            Response::Detail(_, Err(error))
-            | Response::Written {
+            Response::Detail(_, Err(error)) => vec![Effect::Status(app::error_status(&error))],
+            Response::Written {
                 result: Err(error), ..
-            } => vec![Effect::Status(format!("error: {error:#}"))],
+            } => vec![Effect::Status(app::write_error_status(&error))],
         }
     }
 
@@ -972,6 +989,86 @@ mod tests {
         let effects =
             state.on_response(Response::List(Err(anyhow::anyhow!("boom"))), &context(true));
         assert_eq!(effects, vec![Effect::Status("error: boom".into())]);
+    }
+
+    #[test]
+    fn second_list_response_keeps_the_selected_pull_request() {
+        let mut state = loaded_state();
+        press(&mut state, KeyCode::Char('j'));
+        assert_eq!(state.selected().unwrap().pull_request_id, 2);
+        state.on_response(
+            Response::List(Ok(vec![
+                (Section::ToReview, pull_request(9)),
+                (Section::ToReview, pull_request(1)),
+                (Section::ToReview, pull_request(2)),
+            ])),
+            &context(true),
+        );
+        assert_eq!(state.selected().unwrap().pull_request_id, 2);
+        state.on_response(
+            Response::List(Ok(vec![(Section::ToReview, pull_request(9))])),
+            &context(true),
+        );
+        assert_eq!(state.selected().unwrap().pull_request_id, 9);
+    }
+
+    #[test]
+    fn second_detail_response_keeps_pane_and_scroll() {
+        let mut state = loaded_state();
+        press(&mut state, KeyCode::Enter);
+        let detail = || {
+            Response::Detail(
+                1,
+                Ok(Box::new(Detail {
+                    pull_request: pull_request(1),
+                    changes: Vec::new(),
+                    threads: Vec::new(),
+                })),
+            )
+        };
+        state.on_response(detail(), &context(true));
+        state.detail.as_mut().unwrap().scroll = 4;
+        state.on_response(detail(), &context(true));
+        let pane = state.detail.as_ref().unwrap();
+        assert_eq!(pane.scroll, 4);
+        assert!(pane.detail.is_some());
+        let effects = state.on_response(
+            Response::Detail(
+                1,
+                Err(anyhow::anyhow!("offline: GET https://dev.azure.com/x")),
+            ),
+            &context(true),
+        );
+        assert_eq!(
+            effects,
+            [Effect::Status("offline, showing cached data".into())]
+        );
+        assert!(state.detail.as_ref().unwrap().detail.is_some());
+    }
+
+    #[test]
+    fn offline_errors_keep_the_list_and_refuse_writes() {
+        let mut state = loaded_state();
+        let effects = state.on_response(
+            Response::List(Err(anyhow::anyhow!("offline: GET https://dev.azure.com/x"))),
+            &context(true),
+        );
+        assert_eq!(
+            effects,
+            [Effect::Status("offline, showing cached data".into())]
+        );
+        assert_eq!(state.rows.len(), 3);
+        let effects = state.on_response(
+            Response::Written {
+                scope: scope(),
+                repository: "repo-1".into(),
+                id: 1,
+                done: "done".into(),
+                result: Err(anyhow::anyhow!("offline: PUT https://dev.azure.com/x")),
+            },
+            &context(true),
+        );
+        assert_eq!(effects, [Effect::Status("offline: writes disabled".into())]);
     }
 
     #[test]

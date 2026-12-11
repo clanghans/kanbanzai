@@ -30,6 +30,53 @@ kz
 
 Every write (state change, vote, comment) asks for `y` confirmation first. Long text opens in `$VISUAL`/`$EDITOR`.
 
+## Offline and sync
+
+Every read is cached in `$XDG_CACHE_HOME/kanbanzai/cache.sqlite` (default `~/.cache/kanbanzai/`). Views show cached data at once and replace it when ADO answers. The badge in the header says where the data comes from:
+
+| Badge | Meaning |
+|---|---|
+| `● live` | connected, data is current |
+| `↻ cached 2m ago` | showing cached data while the live refresh runs |
+| `○ offline · cached 14m ago` | ADO is unreachable, showing cached data of that age |
+| `○ offline` | ADO is unreachable and nothing is cached |
+
+Writes need a connection. Offline they fail with `offline: writes disabled`. A state change, assignment, edit or board move is rejected if the item changed since it was loaded. The view then reloads the item so you can retry.
+
+`kz sync` fills the cache for the default org and `ADO_PROJECT`: both work item presets, detail and comments of your assigned items, the current sprint board of each of your teams (or only `ADO_TEAM`), and your pull requests with threads. It prints a summary and exits non-zero if a request failed.
+
+To sync every 15 minutes with a systemd user timer, put the variables from Setup into `~/.config/kanbanzai/env` (plain `NAME=value` lines, no `export`) and add:
+
+```ini
+# ~/.config/systemd/user/kz-sync.service
+[Unit]
+Description=Prefetch Azure DevOps data for kanbanzai
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/kanbanzai/env
+ExecStart=%h/.cargo/bin/kz sync
+```
+
+```ini
+# ~/.config/systemd/user/kz-sync.timer
+[Unit]
+Description=Run kz sync every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now kz-sync.timer
+journalctl --user -u kz-sync.service    # last summaries
+```
+
 ## Development
 
 ```bash

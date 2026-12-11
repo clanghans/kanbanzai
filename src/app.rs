@@ -105,6 +105,14 @@ pub enum Request {
     PullRequests(pull_requests::Request),
 }
 
+/// Where a response came from. Every fetch yields at most one `Cache` response
+/// (immediately, if everything was cached) followed by exactly one `Live` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Cache { fetched_at: i64 },
+    Live,
+}
+
 pub enum Response {
     Me(anyhow::Result<Me>),
     Projects(anyhow::Result<Vec<Project>>),
@@ -117,6 +125,36 @@ pub enum Response {
 pub enum EditPurpose {
     WorkItems(work_items::Edit),
     PullRequests(pull_requests::Edit),
+}
+
+/// Status line text for a failed read. Being offline is expected, the view keeps
+/// showing cached data and the full URL would only be noise.
+pub fn error_status(error: &anyhow::Error) -> String {
+    if is_offline(error) {
+        "offline, showing cached data".into()
+    } else {
+        format!("error: {error:#}")
+    }
+}
+
+/// Status line text for a failed write.
+pub fn write_error_status(error: &anyhow::Error) -> String {
+    if is_offline(error) {
+        "offline: writes disabled".into()
+    } else {
+        format!("error: {error:#}")
+    }
+}
+
+fn is_offline(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().starts_with("offline:"))
+}
+
+/// A write with an expected `rev` failed because the item changed on the server.
+pub fn is_stale_rev(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("changed since it was loaded")
 }
 
 pub const GLOBAL_HELP: &[(&str, &str)] = &[
@@ -141,6 +179,10 @@ pub struct App {
     pub projects: Vec<Project>,
     pub status: String,
     pub pending: usize,
+    /// Set through `set_online` by `main` after every loop iteration.
+    pub online: bool,
+    /// `fetched_at` of the cached data currently shown, until live data replaces it.
+    pub cached_at: Option<i64>,
     pub tick: usize,
     /// Bumped on org/project change. Responses from an older generation are dropped.
     pub generation: u64,
@@ -175,6 +217,8 @@ impl App {
             projects: Vec::new(),
             status: String::new(),
             pending: 0,
+            online: true,
+            cached_at: None,
             tick: 0,
             generation: 0,
             work_items: Default::default(),
@@ -279,10 +323,20 @@ impl App {
         out
     }
 
-    pub fn on_response(&mut self, generation: u64, response: Response) -> Vec<Effect> {
-        self.pending = self.pending.saturating_sub(1);
+    pub fn on_response(
+        &mut self,
+        generation: u64,
+        source: Source,
+        response: Response,
+    ) -> Vec<Effect> {
+        if source == Source::Live {
+            self.pending = self.pending.saturating_sub(1);
+        }
         if generation != self.generation {
             return Vec::new();
+        }
+        if let Source::Cache { fetched_at } = source {
+            self.cached_at = Some(self.cached_at.map_or(fetched_at, |at| at.min(fetched_at)));
         }
         let context = &self.context;
         let effects = match response {
@@ -296,13 +350,22 @@ impl App {
                 Vec::new()
             }
             Response::Me(Err(error)) | Response::Projects(Err(error)) => {
-                vec![Effect::Status(format!("error: {error:#}"))]
+                vec![Effect::Status(error_status(&error))]
             }
             Response::WorkItems(response) => self.work_items.on_response(response, context),
             Response::Board(response) => self.board.on_response(response, context),
             Response::PullRequests(response) => self.pull_requests.on_response(response, context),
         };
         self.route(effects)
+    }
+
+    /// `main` calls this after each batch of responses. Live data replaces the
+    /// cached data only once every request has finished while online.
+    pub fn set_online(&mut self, online: bool) {
+        self.online = online;
+        if online && self.pending == 0 {
+            self.cached_at = None;
+        }
     }
 
     /// `text` is `None` when the editor failed or the user left the buffer empty/unchanged.
@@ -553,6 +616,7 @@ mod tests {
         let (mut app, _) = App::new(vec!["org-a".into()], None, None, Teams::default());
         app.on_response(
             0,
+            Source::Live,
             Response::Projects(Ok(vec![
                 project("Alpha"),
                 project("Beta"),
@@ -598,7 +662,7 @@ mod tests {
     fn errors_land_in_status_line() {
         let mut app = app_with_project();
         let pending = app.pending;
-        app.on_response(0, Response::Me(Err(anyhow::anyhow!("boom"))));
+        app.on_response(0, Source::Live, Response::Me(Err(anyhow::anyhow!("boom"))));
         assert_eq!(app.status, "error: boom");
         assert_eq!(app.pending, pending - 1);
     }
@@ -608,7 +672,11 @@ mod tests {
         let mut app = app_with_project();
         press(&mut app, ":org org-b\n");
         assert_eq!(app.generation, 1);
-        app.on_response(0, Response::Projects(Ok(vec![project("Stale")])));
+        app.on_response(
+            0,
+            Source::Live,
+            Response::Projects(Ok(vec![project("Stale")])),
+        );
         assert!(app.projects.is_empty());
     }
 
@@ -645,6 +713,52 @@ mod tests {
         let purpose = EditPurpose::WorkItems(work_items::Edit::Comment { id: 1 });
         assert!(app.on_edited(purpose, None).is_empty());
         assert!(app.status.starts_with("edit cancelled"));
+    }
+
+    #[test]
+    fn only_live_responses_finish_a_request() {
+        let mut app = app_with_project();
+        let pending = app.pending;
+        app.on_response(
+            0,
+            Source::Cache { fetched_at: 100 },
+            Response::Me(Err(anyhow::anyhow!("x"))),
+        );
+        assert_eq!(app.pending, pending);
+        assert_eq!(app.cached_at, Some(100));
+        app.on_response(0, Source::Live, Response::Me(Err(anyhow::anyhow!("x"))));
+        assert_eq!(app.pending, pending - 1);
+    }
+
+    #[test]
+    fn offline_errors_are_short() {
+        let offline = anyhow::anyhow!("offline: GET https://dev.azure.com/x: connect error");
+        assert_eq!(error_status(&offline), "offline, showing cached data");
+        assert_eq!(write_error_status(&offline), "offline: writes disabled");
+        let other = anyhow::anyhow!("404: nope");
+        assert_eq!(error_status(&other), "error: 404: nope");
+        assert_eq!(write_error_status(&other), "error: 404: nope");
+
+        let mut app = app_with_project();
+        app.on_response(0, Source::Live, Response::Me(Err(offline)));
+        assert_eq!(app.status, "offline, showing cached data");
+    }
+
+    #[test]
+    fn cached_at_clears_once_everything_is_live() {
+        let mut app = app_with_project();
+        app.pending = 1;
+        app.on_response(
+            0,
+            Source::Cache { fetched_at: 100 },
+            Response::Projects(Ok(vec![])),
+        );
+        assert_eq!(app.cached_at, Some(100));
+        app.on_response(0, Source::Live, Response::Projects(Ok(vec![])));
+        app.set_online(false);
+        assert_eq!(app.cached_at, Some(100), "offline keeps the cache age");
+        app.set_online(true);
+        assert_eq!(app.cached_at, None);
     }
 
     #[test]

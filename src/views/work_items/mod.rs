@@ -8,8 +8,8 @@ use crate::app::{self, Context, EditPurpose, Effect};
 use crate::nav::ListNav;
 use draw::detail_lines;
 
-/// Title and where clause, cycled with `p`.
-const PRESETS: &[(&str, &str)] = &[
+/// Title and where clause, cycled with `p`. `kz sync` prefetches them.
+pub const PRESETS: &[(&str, &str)] = &[
     (
         "assigned to me",
         "[System.AssignedTo] = @Me AND [System.State] NOT IN ('Closed','Removed','Done')",
@@ -38,6 +38,9 @@ pub struct State {
     loading: bool,
     detail: Option<Detail>,
     picker: Option<Picker>,
+    /// The item whose state picker opens when its states arrive. Cleared by the
+    /// first (cached or live) response, so the second one cannot reopen it.
+    states_for: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -77,15 +80,18 @@ pub enum Request {
         id: u32,
         kind: String,
     },
+    /// `expected_rev` makes ADO reject the write if the item changed meanwhile.
     Update {
         scope: Scope,
         id: u32,
+        expected_rev: u32,
         patch: Value,
         summary: String,
     },
     AssignToMe {
         scope: Scope,
         id: u32,
+        expected_rev: u32,
     },
     Comment {
         scope: Scope,
@@ -112,8 +118,11 @@ pub enum Response {
         id: u32,
         result: Result<Vec<String>>,
     },
-    /// Item id and a status message.
-    Saved(Result<(u32, String)>),
+    /// A status message on success.
+    Saved {
+        id: u32,
+        result: Result<String>,
+    },
     Created(Result<u32>),
 }
 
@@ -127,6 +136,8 @@ pub enum Edit {
     Content {
         id: u32,
         markdown: bool,
+        /// Revision the editor text is based on.
+        rev: u32,
     },
     Create {
         kind: String,
@@ -154,27 +165,35 @@ pub fn execute(client: &Client, request: Request) -> Response {
         Request::Update {
             scope,
             id,
+            expected_rev,
             patch,
             summary,
-        } => Response::Saved(
-            client
-                .update_work_item(&scope, id, &patch)
-                .map(|_| (id, summary)),
-        ),
-        Request::AssignToMe { scope, id } => Response::Saved(
-            client
+        } => Response::Saved {
+            id,
+            result: client
+                .update_work_item(&scope, id, Some(expected_rev), &patch)
+                .map(|_| summary),
+        },
+        Request::AssignToMe {
+            scope,
+            id,
+            expected_rev,
+        } => Response::Saved {
+            id,
+            result: client
                 .unique_name(&scope.org)
                 .and_then(|name| {
                     let patch = field_patch(&[("System.AssignedTo", json!(name))]);
-                    client.update_work_item(&scope, id, &patch)
+                    client.update_work_item(&scope, id, Some(expected_rev), &patch)
                 })
-                .map(|_| (id, format!("#{id} assigned to you"))),
-        ),
-        Request::Comment { scope, id, text } => Response::Saved(
-            client
+                .map(|_| format!("#{id} assigned to you")),
+        },
+        Request::Comment { scope, id, text } => Response::Saved {
+            id,
+            result: client
                 .add_comment(&scope, id, &text)
-                .map(|_| (id, format!("commented on #{id}"))),
-        ),
+                .map(|_| format!("commented on #{id}")),
+        },
         Request::Create { scope, kind, patch } => Response::Created(
             client
                 .create_work_item(&scope, &kind, &patch)
@@ -188,7 +207,7 @@ fn fetch(request: Request) -> Effect {
 }
 
 fn error(error: anyhow::Error) -> Vec<Effect> {
-    vec![Effect::Status(format!("error: {error:#}"))]
+    vec![Effect::Status(app::error_status(&error))]
 }
 
 /// Splits an editor buffer into the title (first line) and the description.
@@ -317,7 +336,8 @@ impl State {
                         purpose: EditPurpose::WorkItems(Edit::Create { kind: choice }),
                     }],
                     Pick::State { id } => {
-                        let Some(scope) = context.scope() else {
+                        let (Some(scope), Some(item)) = (context.scope(), self.known_item(id))
+                        else {
                             return Vec::new();
                         };
                         vec![Effect::Confirm {
@@ -325,6 +345,7 @@ impl State {
                             then: vec![fetch(Request::Update {
                                 scope,
                                 id,
+                                expected_rev: item.rev,
                                 patch: field_patch(&[("System.State", json!(choice))]),
                                 summary: format!("#{id} is now {choice}"),
                             })],
@@ -391,17 +412,24 @@ impl State {
             KeyCode::Char('o') => vec![Effect::Open(url)],
             KeyCode::Char('y') => vec![Effect::Yank(url)],
             KeyCode::Char('s') => match self.known_item(id) {
-                Some(item) => vec![fetch(Request::States {
-                    scope,
-                    id,
-                    kind: item.kind().to_string(),
-                })],
+                Some(item) => {
+                    let kind = item.kind().to_string();
+                    self.states_for = Some(id);
+                    vec![fetch(Request::States { scope, id, kind })]
+                }
                 None => vec![Effect::Status(format!("#{id} is still loading"))],
             },
-            KeyCode::Char('a') => vec![Effect::Confirm {
-                prompt: format!("assign #{id} to you?"),
-                then: vec![fetch(Request::AssignToMe { scope, id })],
-            }],
+            KeyCode::Char('a') => match self.known_item(id) {
+                Some(item) => vec![Effect::Confirm {
+                    prompt: format!("assign #{id} to you?"),
+                    then: vec![fetch(Request::AssignToMe {
+                        scope,
+                        id,
+                        expected_rev: item.rev,
+                    })],
+                }],
+                None => vec![Effect::Status(format!("#{id} is still loading"))],
+            },
             KeyCode::Char('c') => vec![Effect::Edit {
                 text: String::new(),
                 purpose: EditPurpose::WorkItems(Edit::Comment { id }),
@@ -433,10 +461,13 @@ impl State {
             purpose: EditPurpose::WorkItems(Edit::Content {
                 id,
                 markdown: detail.is_markdown("System.Description"),
+                rev: item.rev,
             }),
         })
     }
 
+    /// Every fetch may answer twice, from the cache and then live. A repeated answer
+    /// keeps the cursor, the open detail and its scroll, and never reopens a picker.
     pub fn on_response(&mut self, response: Response, context: &Context) -> Vec<Effect> {
         match response {
             Response::Query { wiql, result } => {
@@ -446,9 +477,15 @@ impl State {
                 self.loading = false;
                 match result {
                     Ok(items) => {
+                        let selected = self.selected_item().map(|item| item.id);
                         self.items = items;
-                        let len = self.visible().len();
-                        self.nav.clamp(len);
+                        let visible = self.visible();
+                        if let Some(position) = selected.and_then(|id| {
+                            visible.iter().position(|index| self.items[*index].id == id)
+                        }) {
+                            self.nav.selected = position;
+                        }
+                        self.nav.clamp(visible.len());
                         Vec::new()
                     }
                     Err(e) => error(e),
@@ -467,13 +504,29 @@ impl State {
                         Vec::new()
                     }
                     Err(e) => {
-                        self.detail = None;
+                        // Keep what is already shown (cached data when offline).
+                        if detail.loaded.is_none() {
+                            self.detail = None;
+                        }
                         error(e)
                     }
                 }
             }
             Response::States { id, result } => match result {
                 Ok(options) => {
+                    if let Some(picker) = &mut self.picker
+                        && picker.purpose == (Pick::State { id })
+                    {
+                        let selected = picker.options.get(picker.selected);
+                        picker.selected = selected
+                            .and_then(|current| options.iter().position(|state| state == current))
+                            .unwrap_or(0);
+                        picker.options = options;
+                        return Vec::new();
+                    }
+                    if self.states_for.take() != Some(id) {
+                        return Vec::new();
+                    }
                     let current = self.known_item(id).map(|item| item.state().to_string());
                     let selected = options
                         .iter()
@@ -486,14 +539,24 @@ impl State {
                     });
                     Vec::new()
                 }
-                Err(e) => error(e),
-            },
-            Response::Saved(Ok((id, summary))) => {
-                let mut effects = vec![Effect::Status(summary)];
-                if self.detail.as_ref().is_some_and(|detail| detail.id == id) {
-                    effects.extend(self.open(id, context));
+                Err(e) => {
+                    self.states_for = None;
+                    error(e)
                 }
-                effects.extend(self.load(context));
+            },
+            Response::Saved {
+                id,
+                result: Ok(summary),
+            } => {
+                let mut effects = vec![Effect::Status(summary)];
+                effects.extend(self.reload_item(id, context));
+                effects
+            }
+            Response::Saved { id, result: Err(e) } => {
+                let mut effects = vec![Effect::Status(app::write_error_status(&e))];
+                if app::is_stale_rev(&e) {
+                    effects.extend(self.reload_item(id, context));
+                }
                 effects
             }
             Response::Created(Ok(id)) => {
@@ -502,8 +565,18 @@ impl State {
                 effects.extend(self.open(id, context));
                 effects
             }
-            Response::Saved(Err(e)) | Response::Created(Err(e)) => error(e),
+            Response::Created(Err(e)) => vec![Effect::Status(app::write_error_status(&e))],
         }
+    }
+
+    /// Reloads the list, and the detail if it shows `id`.
+    fn reload_item(&mut self, id: u32, context: &Context) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.detail.as_ref().is_some_and(|detail| detail.id == id) {
+            effects.extend(self.open(id, context));
+        }
+        effects.extend(self.load(context));
+        effects
     }
 
     pub fn on_edited(&mut self, edit: Edit, text: String, context: &Context) -> Vec<Effect> {
@@ -515,7 +588,7 @@ impl State {
                 format!("add comment to #{id}?"),
                 Request::Comment { scope, id, text },
             ),
-            Edit::Content { id, markdown } => {
+            Edit::Content { id, markdown, rev } => {
                 let (title, description) = split_content(&text);
                 if title.is_empty() {
                     return vec![Effect::Status("error: title is empty".into())];
@@ -525,6 +598,7 @@ impl State {
                     Request::Update {
                         scope,
                         id,
+                        expected_rev: rev,
                         patch: content_patch(title, description, markdown),
                         summary: format!("#{id} saved"),
                     },
