@@ -1,6 +1,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::api::{Me, Project};
+use crate::api::{Me, Project, Scope};
+use crate::views::{board, pull_requests, work_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -30,95 +31,276 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     Normal,
     Help,
     Command(String),
-    ProjectPicker { selected: usize },
+    ProjectPicker {
+        selected: usize,
+    },
+    /// `y` runs `then`, anything else cancels.
+    Confirm {
+        prompt: String,
+        then: Vec<Effect>,
+    },
 }
 
-/// Work for the main loop. `App` stays free of I/O so key handling is unit-testable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where the user is working. Views read it, only `App` changes it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Context {
+    pub org: String,
+    pub project: Option<String>,
+    /// Board team. `None` lets the board view pick one.
+    pub team: Option<String>,
+    pub me: Option<Me>,
+}
+
+impl Context {
+    pub fn scope(&self) -> Option<Scope> {
+        Some(Scope {
+            org: self.org.clone(),
+            project: self.project.clone()?,
+        })
+    }
+}
+
+/// Everything a key press or response can cause. `App` and the views stay free of
+/// I/O so they are unit-testable. `main` executes the remaining effects.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Quit,
     Fetch(Request),
+    /// Ask `prompt [y/N]` in the status line, run `then` on `y`. Use for every write.
+    Confirm {
+        prompt: String,
+        then: Vec<Effect>,
+    },
+    /// Suspend the TUI, open `$EDITOR` on `text`, hand the result to the view
+    /// that owns `purpose` via `on_edited`.
+    Edit {
+        text: String,
+        purpose: EditPurpose,
+    },
+    /// Open a URL in the browser.
+    Open(String),
+    /// Copy text to the clipboard (OSC 52).
+    Yank(String),
+    /// Jump to the work items view and show this item's detail.
+    OpenWorkItem(u32),
+    Status(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Me { org: String },
     Projects { org: String },
+    WorkItems(work_items::Request),
+    Board(board::Request),
+    PullRequests(pull_requests::Request),
 }
 
 pub enum Response {
     Me(anyhow::Result<Me>),
     Projects(anyhow::Result<Vec<Project>>),
+    WorkItems(work_items::Response),
+    Board(board::Response),
+    PullRequests(pull_requests::Response),
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditPurpose {
+    WorkItems(work_items::Edit),
+    PullRequests(pull_requests::Edit),
+}
+
+pub const GLOBAL_HELP: &[(&str, &str)] = &[
+    ("1 2 3  Tab", "switch view"),
+    ("j k  g G", "move"),
+    ("Ctrl-d Ctrl-u", "half page"),
+    ("/", "filter list"),
+    ("r", "refresh"),
+    ("o  y", "open in browser, copy URL"),
+    (":org <name>", "switch organization"),
+    (":project [name]", "switch project (picker)"),
+    (":team <name>", "board team"),
+    ("?", "this help"),
+    ("q  :q  Ctrl-c", "back / quit"),
+];
 
 pub struct App {
     pub tab: Tab,
     pub mode: Mode,
     pub orgs: Vec<String>,
-    pub org: String,
-    pub project: Option<String>,
-    pub me: Option<Me>,
+    pub context: Context,
     pub projects: Vec<Project>,
     pub status: String,
     pub pending: usize,
     pub tick: usize,
+    /// Bumped on org/project change. Responses from an older generation are dropped.
+    pub generation: u64,
+    pub work_items: work_items::State,
+    pub board: board::State,
+    pub pull_requests: pull_requests::State,
 }
 
 impl App {
     /// Returns the app plus the requests to fire on startup.
-    pub fn new(orgs: Vec<String>, project: Option<String>) -> (Self, Vec<Effect>) {
+    pub fn new(
+        orgs: Vec<String>,
+        project: Option<String>,
+        team: Option<String>,
+    ) -> (Self, Vec<Effect>) {
         let org = orgs.first().cloned().unwrap_or_default();
         let mut app = App {
             tab: Tab::WorkItems,
             mode: Mode::Normal,
             orgs,
-            org,
-            project,
-            me: None,
+            context: Context {
+                org,
+                project,
+                team,
+                me: None,
+            },
             projects: Vec::new(),
             status: String::new(),
             pending: 0,
             tick: 0,
+            generation: 0,
+            work_items: Default::default(),
+            board: Default::default(),
+            pull_requests: Default::default(),
         };
         let effects = app.connect();
         (app, effects)
     }
 
     fn connect(&mut self) -> Vec<Effect> {
-        if self.org.is_empty() {
+        if self.context.org.is_empty() {
             self.status = "no organization: set AZURE_DEVOPS_ORGS or use :org <name>".into();
             return Vec::new();
         }
-        let mut effects = vec![self.fetch(Request::Me {
-            org: self.org.clone(),
+        let mut effects = vec![Effect::Fetch(Request::Me {
+            org: self.context.org.clone(),
         })];
-        if self.project.is_none() {
+        if self.context.project.is_none() {
             self.mode = Mode::ProjectPicker { selected: 0 };
-            effects.push(self.fetch(Request::Projects {
-                org: self.org.clone(),
+            effects.push(Effect::Fetch(Request::Projects {
+                org: self.context.org.clone(),
             }));
         }
+        let mut effects = self.route(effects);
+        // `me` may still be loading. Views must cope with `context.me == None`.
+        effects.extend(self.activate());
         effects
     }
 
-    fn fetch(&mut self, request: Request) -> Effect {
-        self.pending += 1;
-        Effect::Fetch(request)
+    fn reset_views(&mut self) {
+        self.generation += 1;
+        self.work_items = Default::default();
+        self.board = Default::default();
+        self.pull_requests = Default::default();
     }
 
-    pub fn on_response(&mut self, response: Response) {
-        self.pending = self.pending.saturating_sub(1);
-        match response {
-            Response::Me(Ok(me)) => self.me = Some(me),
-            Response::Projects(Ok(projects)) => self.projects = projects,
-            Response::Me(Err(error)) | Response::Projects(Err(error)) => {
-                self.status = format!("error: {error:#}");
+    fn set_project(&mut self, project: String) -> Vec<Effect> {
+        self.status = format!("project: {project}");
+        self.context.project = Some(project);
+        self.reset_views();
+        self.activate()
+    }
+
+    fn activate(&mut self) -> Vec<Effect> {
+        let context = &self.context;
+        let effects = match self.tab {
+            Tab::WorkItems => self.work_items.on_activate(context),
+            Tab::Board => self.board.on_activate(context),
+            Tab::PullRequests => self.pull_requests.on_activate(context),
+        };
+        self.route(effects)
+    }
+
+    fn switch_tab(&mut self, tab: Tab) -> Vec<Effect> {
+        self.tab = tab;
+        self.activate()
+    }
+
+    /// Applies the effects `App` owns and passes the rest on to `main`.
+    fn route(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        let mut out = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Fetch(_) => {
+                    self.pending += 1;
+                    out.push(effect);
+                }
+                Effect::Confirm { prompt, then } => self.mode = Mode::Confirm { prompt, then },
+                Effect::OpenWorkItem(id) => {
+                    self.tab = Tab::WorkItems;
+                    let opened = self.work_items.open(id, &self.context);
+                    out.extend(self.route(opened));
+                }
+                Effect::Status(status) => self.status = status,
+                Effect::Quit | Effect::Edit { .. } | Effect::Open(_) | Effect::Yank(_) => {
+                    out.push(effect)
+                }
             }
+        }
+        out
+    }
+
+    pub fn on_response(&mut self, generation: u64, response: Response) -> Vec<Effect> {
+        self.pending = self.pending.saturating_sub(1);
+        if generation != self.generation {
+            return Vec::new();
+        }
+        let context = &self.context;
+        let effects = match response {
+            Response::Me(Ok(me)) => {
+                self.context.me = Some(me);
+                Vec::new()
+            }
+            Response::Projects(Ok(projects)) => {
+                self.projects = projects;
+                Vec::new()
+            }
+            Response::Me(Err(error)) | Response::Projects(Err(error)) => {
+                vec![Effect::Status(format!("error: {error:#}"))]
+            }
+            Response::WorkItems(response) => self.work_items.on_response(response, context),
+            Response::Board(response) => self.board.on_response(response, context),
+            Response::PullRequests(response) => self.pull_requests.on_response(response, context),
+        };
+        self.route(effects)
+    }
+
+    /// `text` is `None` when the editor failed or the user left the buffer empty/unchanged.
+    pub fn on_edited(&mut self, purpose: EditPurpose, text: Option<String>) -> Vec<Effect> {
+        let Some(text) = text else {
+            self.status = "edit cancelled (empty or unchanged)".into();
+            return Vec::new();
+        };
+        let context = &self.context;
+        let effects = match purpose {
+            EditPurpose::WorkItems(edit) => self.work_items.on_edited(edit, text, context),
+            EditPurpose::PullRequests(edit) => self.pull_requests.on_edited(edit, text, context),
+        };
+        self.route(effects)
+    }
+
+    /// Hint from the active view (filter input, selection info) for the status line.
+    pub fn view_hint(&self) -> Option<String> {
+        match self.tab {
+            Tab::WorkItems => self.work_items.hint(),
+            Tab::Board => self.board.hint(),
+            Tab::PullRequests => self.pull_requests.hint(),
+        }
+    }
+
+    pub fn view_help(&self) -> &'static [(&'static str, &'static str)] {
+        match self.tab {
+            Tab::WorkItems => self.work_items.help(),
+            Tab::Board => self.board.help(),
+            Tab::PullRequests => self.pull_requests.help(),
         }
     }
 
@@ -131,6 +313,16 @@ impl App {
             Mode::Help => {
                 self.mode = Mode::Normal;
                 Vec::new()
+            }
+            Mode::Confirm { then, .. } => {
+                let then = std::mem::take(then);
+                self.mode = Mode::Normal;
+                if key.code == KeyCode::Char('y') {
+                    self.route(then)
+                } else {
+                    self.status = "cancelled".into();
+                    Vec::new()
+                }
             }
             Mode::Command(line) => match key.code {
                 KeyCode::Esc => {
@@ -163,9 +355,9 @@ impl App {
                     KeyCode::Char('G') | KeyCode::End => *selected = last,
                     KeyCode::Enter => {
                         if let Some(project) = self.projects.get(*selected) {
-                            self.project = Some(project.name.clone());
-                            self.status = format!("project: {}", project.name);
+                            let name = project.name.clone();
                             self.mode = Mode::Normal;
+                            return self.set_project(name);
                         }
                     }
                     KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
@@ -177,15 +369,24 @@ impl App {
     }
 
     fn on_normal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let context = &self.context;
+        let consumed = match self.tab {
+            Tab::WorkItems => self.work_items.on_key(key, context),
+            Tab::Board => self.board.on_key(key, context),
+            Tab::PullRequests => self.pull_requests.on_key(key, context),
+        };
+        if let Some(effects) = consumed {
+            return self.route(effects);
+        }
         match key.code {
             KeyCode::Char('q') => return vec![Effect::Quit],
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
-            KeyCode::Char('1') => self.tab = Tab::WorkItems,
-            KeyCode::Char('2') => self.tab = Tab::Board,
-            KeyCode::Char('3') => self.tab = Tab::PullRequests,
-            KeyCode::Tab => self.tab = self.tab.cycle(1),
-            KeyCode::BackTab => self.tab = self.tab.cycle(-1),
+            KeyCode::Char('1') => return self.switch_tab(Tab::WorkItems),
+            KeyCode::Char('2') => return self.switch_tab(Tab::Board),
+            KeyCode::Char('3') => return self.switch_tab(Tab::PullRequests),
+            KeyCode::Tab => return self.switch_tab(self.tab.cycle(1)),
+            KeyCode::BackTab => return self.switch_tab(self.tab.cycle(-1)),
             _ => {}
         }
         Vec::new()
@@ -203,31 +404,55 @@ impl App {
                 Vec::new()
             }
             ("org", org) => {
-                self.org = org.to_string();
-                self.project = None;
-                self.me = None;
+                self.context = Context {
+                    org: org.to_string(),
+                    ..Context::default()
+                };
                 self.projects.clear();
+                self.reset_views();
                 self.connect()
             }
             ("project", "") => {
                 self.mode = Mode::ProjectPicker { selected: 0 };
                 if self.projects.is_empty() {
-                    vec![self.fetch(Request::Projects {
-                        org: self.org.clone(),
-                    })]
+                    let fetch = Effect::Fetch(Request::Projects {
+                        org: self.context.org.clone(),
+                    });
+                    self.route(vec![fetch])
                 } else {
                     Vec::new()
                 }
             }
-            ("project", project) => {
-                self.project = Some(project.to_string());
-                self.status = format!("project: {project}");
+            ("project", project) => self.set_project(project.to_string()),
+            ("team", "") => {
+                self.status = format!(
+                    "team: {}",
+                    self.context.team.as_deref().unwrap_or("<board picks one>")
+                );
                 Vec::new()
+            }
+            ("team", team) => {
+                self.context.team = Some(team.to_string());
+                self.status = format!("team: {team}");
+                self.generation += 1;
+                self.board = Default::default();
+                self.activate()
             }
             ("", _) => Vec::new(),
             (unknown, _) => {
-                self.status = format!("unknown command: {unknown}");
-                Vec::new()
+                let context = &self.context;
+                let handled = match self.tab {
+                    Tab::WorkItems => self.work_items.on_command(unknown, argument, context),
+                    Tab::Board => None,
+                    Tab::PullRequests => None,
+                };
+                match handled {
+                    Some(effects) => self.route(effects),
+                    None => {
+                        self.status = format!("unknown command: {unknown}");
+                        Vec::new()
+                    }
+                }
             }
         }
     }
@@ -257,44 +482,54 @@ mod tests {
         }
     }
 
+    fn app_with_project() -> App {
+        App::new(vec!["org-a".into()], Some("P".into()), None).0
+    }
+
     #[test]
     fn startup_without_project_fetches_projects_and_opens_picker() {
-        let (app, effects) = App::new(vec!["org-a".into()], None);
+        let (app, effects) = App::new(vec!["org-a".into()], None, None);
         assert_eq!(app.mode, Mode::ProjectPicker { selected: 0 });
-        assert_eq!(app.pending, 2);
         assert!(effects.contains(&Effect::Fetch(Request::Projects {
+            org: "org-a".into()
+        })));
+        assert_eq!(
+            app.pending,
+            effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Fetch(_)))
+                .count()
+        );
+    }
+
+    #[test]
+    fn startup_with_project_fetches_identity() {
+        let (app, effects) = App::new(vec!["org-a".into()], Some("P".into()), None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(effects.contains(&Effect::Fetch(Request::Me {
             org: "org-a".into()
         })));
     }
 
     #[test]
-    fn startup_with_project_only_fetches_identity() {
-        let (app, effects) = App::new(vec!["org-a".into()], Some("P".into()));
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(
-            effects,
-            vec![Effect::Fetch(Request::Me {
-                org: "org-a".into()
-            })]
-        );
-    }
-
-    #[test]
     fn picker_selects_project_with_vim_keys() {
-        let (mut app, _) = App::new(vec!["org-a".into()], None);
-        app.on_response(Response::Projects(Ok(vec![
-            project("Alpha"),
-            project("Beta"),
-            project("Gamma"),
-        ])));
+        let (mut app, _) = App::new(vec!["org-a".into()], None, None);
+        app.on_response(
+            0,
+            Response::Projects(Ok(vec![
+                project("Alpha"),
+                project("Beta"),
+                project("Gamma"),
+            ])),
+        );
         press(&mut app, "jjjk\n");
-        assert_eq!(app.project.as_deref(), Some("Beta"));
+        assert_eq!(app.context.project.as_deref(), Some("Beta"));
         assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
     fn tabs_switch_by_number_and_cycle() {
-        let (mut app, _) = App::new(vec!["org-a".into()], Some("P".into()));
+        let mut app = app_with_project();
         press(&mut app, "3");
         assert_eq!(app.tab, Tab::PullRequests);
         app.on_key(KeyEvent::from(KeyCode::Tab));
@@ -305,10 +540,10 @@ mod tests {
 
     #[test]
     fn org_command_reconnects() {
-        let (mut app, _) = App::new(vec!["org-a".into()], Some("P".into()));
+        let mut app = app_with_project();
         let effects = press(&mut app, ":org org-b\n");
-        assert_eq!(app.org, "org-b");
-        assert_eq!(app.project, None);
+        assert_eq!(app.context.org, "org-b");
+        assert_eq!(app.context.project, None);
         assert!(effects.contains(&Effect::Fetch(Request::Me {
             org: "org-b".into()
         })));
@@ -317,16 +552,61 @@ mod tests {
 
     #[test]
     fn quit_from_normal_and_command_mode() {
-        let (mut app, _) = App::new(vec!["org-a".into()], Some("P".into()));
-        assert_eq!(press(&mut app, "q"), vec![Effect::Quit]);
-        assert_eq!(press(&mut app, ":q\n"), vec![Effect::Quit]);
+        let mut app = app_with_project();
+        assert!(press(&mut app, "q").contains(&Effect::Quit));
+        assert!(press(&mut app, ":q\n").contains(&Effect::Quit));
     }
 
     #[test]
     fn errors_land_in_status_line() {
-        let (mut app, _) = App::new(vec!["org-a".into()], Some("P".into()));
-        app.on_response(Response::Me(Err(anyhow::anyhow!("boom"))));
+        let mut app = app_with_project();
+        let pending = app.pending;
+        app.on_response(0, Response::Me(Err(anyhow::anyhow!("boom"))));
         assert_eq!(app.status, "error: boom");
-        assert_eq!(app.pending, 0);
+        assert_eq!(app.pending, pending - 1);
+    }
+
+    #[test]
+    fn stale_generation_responses_are_dropped() {
+        let mut app = app_with_project();
+        press(&mut app, ":org org-b\n");
+        assert_eq!(app.generation, 1);
+        app.on_response(0, Response::Projects(Ok(vec![project("Stale")])));
+        assert!(app.projects.is_empty());
+    }
+
+    #[test]
+    fn confirm_runs_effects_only_on_y() {
+        let mut app = app_with_project();
+        let fetch = Effect::Fetch(Request::Me { org: "x".into() });
+        app.route(vec![Effect::Confirm {
+            prompt: "do it?".into(),
+            then: vec![fetch.clone()],
+        }]);
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert_eq!(press(&mut app, "y"), vec![fetch.clone()]);
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.route(vec![Effect::Confirm {
+            prompt: "do it?".into(),
+            then: vec![fetch],
+        }]);
+        assert!(press(&mut app, "n").is_empty());
+        assert_eq!(app.status, "cancelled");
+    }
+
+    #[test]
+    fn status_effect_sets_status() {
+        let mut app = app_with_project();
+        assert!(app.route(vec![Effect::Status("hi".into())]).is_empty());
+        assert_eq!(app.status, "hi");
+    }
+
+    #[test]
+    fn cancelled_edit_reports_status() {
+        let mut app = app_with_project();
+        let purpose = EditPurpose::WorkItems(work_items::Edit::Comment { id: 1 });
+        assert!(app.on_edited(purpose, None).is_empty());
+        assert!(app.status.starts_with("edit cancelled"));
     }
 }

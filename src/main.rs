@@ -1,17 +1,23 @@
 mod api;
 mod app;
+mod nav;
 mod ui;
+mod views;
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::collections::VecDeque;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use api::Client;
 use app::{App, Effect, Request, Response};
+use views::{board, pull_requests, work_items};
 
 const FRAME: Duration = Duration::from_millis(80);
 
@@ -23,10 +29,14 @@ fn main() -> Result<()> {
         .filter(|org| !org.is_empty())
         .map(String::from)
         .collect();
-    let project = std::env::var("ADO_PROJECT").ok().filter(|p| !p.is_empty());
+    let env = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value: &String| !value.is_empty())
+    };
 
     let terminal = ratatui::init();
-    let result = run(terminal, client, orgs, project);
+    let result = run(terminal, client, orgs, env("ADO_PROJECT"), env("ADO_TEAM"));
     ratatui::restore();
     result
 }
@@ -36,19 +46,42 @@ fn run(
     client: Client,
     orgs: Vec<String>,
     project: Option<String>,
+    team: Option<String>,
 ) -> Result<()> {
-    let (sender, receiver): (Sender<Response>, Receiver<Response>) = mpsc::channel();
-    let (mut app, mut effects) = App::new(orgs, project);
+    let (sender, receiver) = mpsc::channel::<(u64, Response)>();
+    let (mut app, effects) = App::new(orgs, project, team);
+    let mut queue = VecDeque::from(effects);
 
     loop {
-        for effect in effects.drain(..) {
+        while let Some(effect) = queue.pop_front() {
             match effect {
                 Effect::Quit => return Ok(()),
-                Effect::Fetch(request) => spawn_request(&client, &sender, request),
+                Effect::Fetch(request) => spawn(&client, &sender, app.generation, request),
+                Effect::Edit { text, purpose } => {
+                    let edited = edit_in_editor(&mut terminal, &text);
+                    if let Err(error) = &edited {
+                        app.status = format!("error: {error:#}");
+                    }
+                    queue.extend(app.on_edited(purpose, edited.ok().flatten()));
+                }
+                Effect::Open(url) => {
+                    if let Err(error) = open_in_browser(&url) {
+                        app.status = format!("error: {error:#}");
+                    }
+                }
+                Effect::Yank(text) => {
+                    copy_to_clipboard(&text)?;
+                    app.status = format!("copied {text}");
+                }
+                // `App::route` consumes these before they reach the loop.
+                Effect::Confirm { .. } | Effect::OpenWorkItem(_) | Effect::Status(_) => {}
             }
         }
-        for response in receiver.try_iter() {
-            app.on_response(response);
+        for (generation, response) in receiver.try_iter() {
+            queue.extend(app.on_response(generation, response));
+        }
+        if !queue.is_empty() {
+            continue;
         }
 
         terminal.draw(|frame| ui::draw(frame, &app))?;
@@ -58,20 +91,112 @@ fn run(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            effects = app.on_key(key);
+            queue.extend(app.on_key(key));
         }
     }
 }
 
-fn spawn_request(client: &Client, sender: &Sender<Response>, request: Request) {
+fn spawn(client: &Client, sender: &Sender<(u64, Response)>, generation: u64, request: Request) {
     let client = client.clone();
     let sender = sender.clone();
     thread::spawn(move || {
         let response = match request {
             Request::Me { org } => Response::Me(client.me(&org)),
             Request::Projects { org } => Response::Projects(client.projects(&org)),
+            Request::WorkItems(request) => {
+                Response::WorkItems(work_items::execute(&client, request))
+            }
+            Request::Board(request) => Response::Board(board::execute(&client, request)),
+            Request::PullRequests(request) => {
+                Response::PullRequests(pull_requests::execute(&client, request))
+            }
         };
         // The receiver only disappears when the app is quitting.
-        let _ = sender.send(response);
+        let _ = sender.send((generation, response));
     });
+}
+
+/// Suspends the TUI and edits `text` in `$VISUAL`/`$EDITOR` (fallback `vi`).
+/// Returns `None` if the result is empty or unchanged.
+fn edit_in_editor(terminal: &mut DefaultTerminal, text: &str) -> Result<Option<String>> {
+    let path = std::env::temp_dir().join(format!("kanbanzai-{}.md", std::process::id()));
+    std::fs::write(&path, text)?;
+    ratatui::restore();
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    // Through `sh` so `EDITOR="code --wait"` works.
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path)
+        .status();
+    *terminal = ratatui::init();
+    terminal.clear()?;
+    let edited = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    if !status
+        .with_context(|| format!("starting {editor}"))?
+        .success()
+    {
+        bail!("{editor} exited with an error");
+    }
+    let edited = edited?.trim_end().to_string();
+    Ok((!edited.is_empty() && edited != text.trim_end()).then_some(edited))
+}
+
+fn open_in_browser(url: &str) -> Result<()> {
+    Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("xdg-open")?;
+    Ok(())
+}
+
+/// OSC 52: the terminal (also through tmux/ssh) puts the text on the clipboard.
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    let mut stdout = std::io::stdout();
+    write!(stdout, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        let cases = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(super::base64(input.as_bytes()), expected);
+        }
+    }
 }
